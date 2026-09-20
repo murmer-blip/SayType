@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import SayTypeCore
 
@@ -8,6 +9,7 @@ final class DictationCoordinator {
     private let stateChanged: (SayTypeState) -> Void
     private var state: SayTypeState = .idle
     private var resetTask: Task<Void, Never>?
+    private var capsLockEnabledAtRecordingStart = false
 
     init(stateChanged: @escaping (SayTypeState) -> Void) {
         self.stateChanged = stateChanged
@@ -27,9 +29,9 @@ final class DictationCoordinator {
         switch state.toggleAction(fromHotKey: fromHotKey) {
         case .showHotKeyThenStart:
             publish(.hotkeyReceived)
-            Task { await startRecording() }
+            beginRecording()
         case .start:
-            Task { await startRecording() }
+            beginRecording()
         case .stop:
             Task { await stopAndPaste() }
         case .ignore:
@@ -39,6 +41,12 @@ final class DictationCoordinator {
 
     func setFailure(_ message: String) {
         publish(.failed(message: message))
+    }
+
+    private func beginRecording() {
+        capsLockEnabledAtRecordingStart = CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
+        AppLog.write("caps lock at recording start enabled=\(capsLockEnabledAtRecordingStart)")
+        Task { await startRecording() }
     }
 
     private func startRecording() async {
@@ -56,6 +64,7 @@ final class DictationCoordinator {
             AppLog.write("recording started")
             publish(.recording(partialText: ""))
         } catch {
+            capsLockEnabledAtRecordingStart = false
             AppLog.write("start recording failed: \(friendly(error))")
             publish(.failed(message: friendly(error)))
         }
@@ -66,7 +75,12 @@ final class DictationCoordinator {
         do {
             AppLog.write("stop recording requested")
             publish(.transcribing(partialText: partial))
-            let text = try await dictationService.stop()
+            let transcript = try await dictationService.stop()
+            let text = TranscriptCapitalization.applyingCapsLock(
+                to: transcript,
+                enabled: capsLockEnabledAtRecordingStart
+            )
+            capsLockEnabledAtRecordingStart = false
             AppLog.write("transcription finished chars=\(text.count)")
             guard !text.isEmpty else {
                 publish(.finished(text: ""))
@@ -79,6 +93,7 @@ final class DictationCoordinator {
             publish(.finished(text: text))
             scheduleReset()
         } catch {
+            capsLockEnabledAtRecordingStart = false
             AppLog.write("stop recording failed: \(friendly(error))")
             publish(.failed(message: friendly(error)))
             await dictationService.cancel()

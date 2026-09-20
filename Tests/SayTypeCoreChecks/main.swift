@@ -15,11 +15,13 @@ struct SayTypeCoreChecks {
         checkMenuToggleStartsWithoutHotKeyFeedback()
         checkBusyToggleStatesIgnoreRepeatedToggle()
         checkDefaultHotKeyUsesOptionSpace()
+        checkCapsLockUppercasesTranscript()
+        checkCapsLockOffPreservesTranscript()
         checkAudioInputSelectorPrefersBuiltInMicOverDefaultBluetooth()
         checkAudioInputSelectorFallsBackToDefaultPhysicalInput()
         checkAudioInputSelectorIgnoresOutputOnlyDevices()
         checkAudioInputSelectorUsesVirtualOnlyAsLastResort()
-        print("SayTypeCoreChecks: 15 checks passed")
+        print("SayTypeCoreChecks: 17 checks passed")
     }
 
     private static func checkTranscriptAssemblerReplacesVolatileTextUntilFinalized() {
@@ -112,6 +114,14 @@ struct SayTypeCoreChecks {
         expect(SayTypeDefaults.hotKey.displayName == "Option+Space")
         expect(SayTypeDefaults.hotKey.carbonKeyCode == 49)
         expect(SayTypeDefaults.hotKey.carbonModifiers == 0x0800)
+    }
+
+    private static func checkCapsLockUppercasesTranscript() {
+        expect(TranscriptCapitalization.applyingCapsLock(to: "SayType 42, café. 中文", enabled: true) == "SAYTYPE 42, CAFÉ. 中文")
+    }
+
+    private static func checkCapsLockOffPreservesTranscript() {
+        expect(TranscriptCapitalization.applyingCapsLock(to: "SayType", enabled: false) == "SayType")
     }
 
     private static func checkAudioInputSelectorPrefersBuiltInMicOverDefaultBluetooth() {
