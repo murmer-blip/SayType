@@ -72,6 +72,10 @@ BIN_DIR="$(swift build -c "$CONFIGURATION" --show-bin-path)"
 mkdir -p "$MACOS"
 rm -rf "$CONTENTS/_CodeSignature"
 cp "$BIN_DIR/SayType" "$MACOS/SayType"
+RESOURCE_BUNDLE="SayType_SayTypeCore.bundle"
+mkdir -p "$CONTENTS/Resources"
+rm -rf "$CONTENTS/Resources/$RESOURCE_BUNDLE"
+cp -R "$BIN_DIR/$RESOURCE_BUNDLE" "$CONTENTS/Resources/$RESOURCE_BUNDLE"
 chmod +x "$MACOS/SayType"
 
 cat > "$CONTENTS/Info.plist" <<'PLIST'

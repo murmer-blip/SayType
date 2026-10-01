@@ -4,6 +4,7 @@ import SayTypeCore
 @main
 struct SayTypeCoreChecks {
     static func main() {
+        EmojiChecks.run()
         checkTranscriptAssemblerReplacesVolatileTextUntilFinalized()
         checkTranscriptAssemblerKeepsFinalSegmentsAndCurrentVolatileTail()
         checkDomainVocabularyHasNoPublicBuiltInTerms()

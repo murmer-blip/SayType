@@ -11,6 +11,27 @@ Tiny macOS menu-bar dictation app using Apple native on-device speech.
 - Uses macOS 26 `SpeechAnalyzer` + `DictationTranscriber`.
 - The menu-bar icon changes color and symbol for ready, hotkey, preparing, recording, finishing, pasting, finished, and error states.
 
+## Spoken emojis
+
+Say **“insert [description] emoji”** anywhere in your dictation. SayType converts the
+command after recording finishes, before pasting:
+
+- “See you in Taiwan insert Taiwan emoji” → “See you in Taiwan 🇹🇼”
+- “Great work insert celebration emoji” → “Great work 🎉”
+- “Thanks insert thumbs up emoji” → “Thanks 👍”
+- “insert thumbs up medium skin tone emoji” → “👍🏽”
+
+Names, country names, everyday aliases and search keywords work; you don't need an
+emoji code. Ambiguous descriptions automatically use the best match, without a
+picker. Small spelling/recognition errors are tolerated. Commands without a useful
+match stay as spoken text. Say **“literal insert Taiwan emoji”** to paste the words
+“insert Taiwan emoji” instead. The command and search descriptions currently use English.
+
+Search runs entirely offline against 3,781 fully qualified Unicode Emoji 16.0
+sequences, with English names and keywords from CLDR 46. Personal vocabulary stays
+in your local dictionary. The catalog ships with the Unicode license; regenerate it
+with `python3 scripts/generate-emoji-catalog.py` (requires internet access).
+
 ## Build
 
 ```bash

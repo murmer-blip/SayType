@@ -12,7 +12,7 @@ let package = Package(
         .executable(name: "SayType", targets: ["SayTypeApp"]),
     ],
     targets: [
-        .target(name: "SayTypeCore"),
+        .target(name: "SayTypeCore", resources: [.copy("Resources")]),
         .executableTarget(
             name: "SayTypeApp",
             dependencies: ["SayTypeCore"],
