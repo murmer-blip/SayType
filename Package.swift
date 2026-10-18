@@ -24,6 +24,7 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("CoreAudio"),
                 .linkedFramework("Speech"),
+                .linkedFramework("ServiceManagement"),
             ]
         ),
         .executableTarget(

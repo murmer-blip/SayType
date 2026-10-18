@@ -2,6 +2,13 @@ import Foundation
 import SayTypeCore
 
 enum VocabularyStore {
+    private enum HintError: LocalizedError {
+        case listFull
+
+        var errorDescription: String? {
+            "Your hint list is full (100 phrases). Remove old hints from the file before adding more."
+        }
+    }
     static func load() -> DomainVocabulary {
         do {
             let url = try vocabularyURL()
@@ -33,6 +40,46 @@ enum VocabularyStore {
         return applicationSupport
             .appendingPathComponent("SayType", isDirectory: true)
             .appendingPathComponent("dictionary.json", isDirectory: false)
+    }
+
+    @discardableResult
+    static func ensureFile() throws -> URL {
+        let url = try vocabularyURL()
+        if !FileManager.default.fileExists(atPath: url.path) {
+            try write(.builtIn, to: url)
+        }
+        return url
+    }
+
+    @discardableResult
+    static func addHints(_ text: String) throws -> Int {
+        let url = try ensureFile()
+        return try addHints(text, to: url)
+    }
+
+    // Read strictly here: a malformed hand-edited file must never be overwritten.
+    @discardableResult
+    static func addHints(_ text: String, to url: URL) throws -> Int {
+        var vocabulary = try JSONDecoder().decode(DomainVocabulary.self, from: Data(contentsOf: url))
+        var seen = Set(vocabulary.terms.flatMap { [$0.text] + $0.hints }.map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        })
+        var added = 0
+        for line in text.components(separatedBy: .newlines) {
+            let phrase = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !phrase.isEmpty, seen.insert(phrase.lowercased()).inserted {
+                vocabulary.terms.append(.init(text: phrase))
+                added += 1
+            }
+        }
+        if added > 0 {
+            let count = Set(vocabulary.terms.flatMap { [$0.text] + $0.hints }.map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            }.filter { !$0.isEmpty }).count
+            guard count <= DomainVocabulary.maximumRecognitionHints else { throw HintError.listFull }
+            try write(vocabulary, to: url)
+        }
+        return added
     }
 
     private static func write(_ vocabulary: DomainVocabulary, to url: URL) throws {
