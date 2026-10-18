@@ -22,10 +22,10 @@ final class WalkthroughController {
         self.model = model
         model.requestPermissions = onRequestPermissions
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 640, height: 640),
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 560),
             styleMask: [.titled, .closable], backing: .buffered, defer: false
         )
-        window.title = "Welcome to SayType"
+        window.title = "SayType walkthrough"
         window.isReleasedWhenClosed = false
         window.contentViewController = NSHostingController(rootView: WalkthroughView(model: model) { [weak window] in
             window?.close()
@@ -128,13 +128,9 @@ private struct WalkthroughView: View {
             }
             Spacer(minLength: 0)
             Divider()
-            Toggle("Don’t show this walkthrough on launch", isOn: Binding(
-                get: { !showOnLaunch }, set: { showOnLaunch = !$0 }
-            ))
-            .toggleStyle(.checkbox).font(.system(size: 12))
             HStack {
-                Text("Reopen anytime from the SayType menu.")
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                Toggle("Open walkthrough on launch", isOn: $showOnLaunch)
+                    .toggleStyle(.checkbox).font(.system(size: 12))
                 Spacer()
                 if model.page > 0 {
                     Button("Back") { model.page -= 1 }
@@ -147,7 +143,7 @@ private struct WalkthroughView: View {
                 .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(30).frame(width: 640, height: 640)
+        .padding(30).frame(width: 640, height: 560)
         .background(Color(nsColor: .windowBackgroundColor))
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.refreshLogin()
@@ -159,7 +155,7 @@ private struct WalkthroughView: View {
 
     private var dictation: some View {
         VStack(alignment: .leading, spacing: 20) {
-            heading("Your voice, right where you type.", subtitle: "One shortcut to start. The same shortcut to paste.")
+            heading("Dictate")
             HStack(spacing: 10) {
                 Text("⌥ Space").font(.system(size: 26, weight: .semibold, design: .rounded))
                 Text("Option + Space").foregroundStyle(.secondary)
@@ -172,12 +168,12 @@ private struct WalkthroughView: View {
                     .frame(width: 30)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Wait for the orange microphone.").fontWeight(.semibold)
-                    Text("Look in the menu bar at the top of your screen. When it turns orange, speak.")
+                    Text("At the top of your screen. Speak once it turns orange.")
                         .foregroundStyle(.secondary)
                 }
             }
-            instruction("3", "Press Option + Space again.", detail: "SayType stops listening and pastes your words.")
-            Text("Caps Lock on when you start → ALL CAPS. Turn it off before starting for normal text.")
+            instruction("3", "Press Option + Space again.", detail: "Stop and paste your words.")
+            Text("Caps Lock on when you start → ALL CAPS. Off → normal text.")
                 .font(.system(size: 13)).foregroundStyle(.secondary)
         }
         .font(.system(size: 14))
@@ -185,8 +181,8 @@ private struct WalkthroughView: View {
 
     private var vocabulary: some View {
         VStack(alignment: .leading, spacing: 14) {
-            heading("Make it better for your words.", subtitle: "Add frequently misheard names or words from your work as you go.")
-            Text("One word or phrase per line. Save hints; they apply to your next dictation.")
+            heading("Vocabulary hints", subtitle: "Add frequently misheard names or domain-specific words as you go.")
+            Text("One phrase per line. Save hints to use them next time.")
                 .font(.system(size: 14))
             TextEditor(text: $model.newHints)
                 .font(.system(size: 14)).padding(6).frame(height: 82)
@@ -204,10 +200,10 @@ private struct WalkthroughView: View {
                 Text(model.vocabularyMessage).font(.system(size: 12)).foregroundStyle(.secondary)
                     .accessibilityIdentifier("vocabulary-save-result")
             }
-            Label("Your hints stay on this Mac. They’re never shared with others.", systemImage: "lock.fill")
+            Label("Only on this Mac. Never shared with others.", systemImage: "lock.fill")
                 .font(.system(size: 13)).foregroundStyle(accent)
             VStack(alignment: .leading, spacing: 8) {
-                Text("Your local hint file").font(.system(size: 12, weight: .semibold))
+                Text("Local hint file").font(.system(size: 12, weight: .semibold))
                 Text("~/Library/Application Support/SayType/dictionary.json")
                     .font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
                 HStack(spacing: 12) {
@@ -222,13 +218,13 @@ private struct WalkthroughView: View {
 
     private var startup: some View {
         VStack(alignment: .leading, spacing: 22) {
-            heading("Ready whenever you are.", subtitle: "Keep SayType one shortcut away, even after a restart.")
+            heading("Startup & permissions")
             VStack(alignment: .leading, spacing: 8) {
                 Toggle("Start SayType at login", isOn: Binding(get: { model.loginEnabled }, set: model.setLogin))
                     .toggleStyle(.switch).font(.system(size: 15, weight: .semibold))
                 Text(model.loginEnabled
-                     ? "On — SayType opens in your menu bar after you restart and sign in."
-                     : "Turn this on to have SayType open in your menu bar after you sign in.")
+                     ? "Opens automatically after restart and sign-in."
+                     : "Turn on to open automatically after restart and sign-in.")
                     .font(.system(size: 14)).foregroundStyle(.secondary)
                 if model.loginApproval {
                     Text("Allow SayType in Login Items to finish turning this on.").font(.system(size: 13))
@@ -241,8 +237,8 @@ private struct WalkthroughView: View {
             }
             .padding(18).background(accent.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
             VStack(alignment: .leading, spacing: 10) {
-                Text("Allow dictation once").font(.system(size: 16, weight: .semibold))
-                Text("SayType needs Microphone, Speech Recognition and Accessibility. Use the button, then allow any macOS prompts.")
+                Text("Permissions").font(.system(size: 16, weight: .semibold))
+                Text("Allow Microphone, Speech Recognition and Accessibility when prompted.")
                     .font(.system(size: 14)).foregroundStyle(.secondary)
                 Button(model.requestingPermissions ? "Requesting…" : "Enable dictation…") { model.enablePermissions() }
                     .disabled(model.requestingPermissions)
@@ -250,15 +246,15 @@ private struct WalkthroughView: View {
                     Text(model.permissionMessage).font(.system(size: 12)).foregroundStyle(.secondary)
                 }
             }
-            Text("All set? Close this guide, click a text field, then press Option + Space.")
-                .font(.system(size: 13)).foregroundStyle(.secondary)
         }
     }
 
-    private func heading(_ title: String, subtitle: String) -> some View {
+    private func heading(_ title: String, subtitle: String? = nil) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(title).font(.system(size: 27, weight: .bold)).tracking(-0.5)
-            Text(subtitle).font(.system(size: 14)).foregroundStyle(.secondary)
+            if let subtitle {
+                Text(subtitle).font(.system(size: 14)).foregroundStyle(.secondary)
+            }
         }
     }
 
