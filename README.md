@@ -2,6 +2,14 @@
 
 Tiny macOS menu-bar dictation app using Apple native on-device speech.
 
+## Download or update
+
+Download **SayType-macOS-universal.zip** from the [latest release](https://github.com/murmer-blip/SayType/releases/latest). Requires macOS 26 or later; the download includes Apple silicon and Intel binaries.
+
+To update, quit SayType from its menu-bar menu, unzip the download, and replace the existing **SayType.app** in Applications (or wherever you installed it). Open the replacement app. Your personal hints and saved preferences stay on your Mac. This is a manual update; there is no automatic updater.
+
+The release is signed with an Apple Development certificate and is not notarized. If macOS blocks opening it, follow the launch instructions on the release page. Allow the requested permissions if macOS asks again after updating.
+
 ## MVP
 
 - Hotkey: `Option+Space`
@@ -49,6 +57,8 @@ Preserving a tab character does not move focus or send a Tab keystroke.
 scripts/test.sh
 scripts/install-dev.sh
 ```
+
+To build the distributable app for both architectures, run `scripts/build-app.sh --universal`. The app is written to `build/SayType.app` by default.
 
 `scripts/install-dev.sh` installs and opens the app at `~/Applications/SayType.app` by default. Use `SAYTYPE_DEV_APP=/path/to/SayType.app` to choose a different stable dev path.
 

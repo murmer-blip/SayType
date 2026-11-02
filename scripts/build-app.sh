@@ -4,9 +4,14 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CONFIGURATION="${CONFIGURATION:-release}"
 APP="${SAYTYPE_APP_PATH:-$ROOT/build/SayType.app}"
+BUILD_ARGS=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --universal)
+      BUILD_ARGS=(--arch arm64 --arch x86_64)
+      shift
+      ;;
     --app)
       if [[ $# -lt 2 ]]; then
         echo "--app requires a path" >&2
@@ -17,7 +22,9 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       cat <<'USAGE'
-Usage: scripts/build-app.sh [--app PATH]
+Usage: scripts/build-app.sh [--app PATH] [--universal]
+
+--universal builds for both Apple silicon and Intel Macs.
 
 Environment:
   CONFIGURATION            Swift build configuration. Defaults to release.
@@ -66,8 +73,8 @@ detect_sign_identity() {
 }
 
 cd "$ROOT"
-swift build -c "$CONFIGURATION"
-BIN_DIR="$(swift build -c "$CONFIGURATION" --show-bin-path)"
+swift build -c "$CONFIGURATION" ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
+BIN_DIR="$(swift build -c "$CONFIGURATION" ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} --show-bin-path)"
 
 mkdir -p "$MACOS"
 rm -rf "$CONTENTS/_CodeSignature"
@@ -94,9 +101,9 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>0.2.0</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>2</string>
   <key>LSMinimumSystemVersion</key>
   <string>26.0</string>
   <key>LSUIElement</key>
