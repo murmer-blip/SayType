@@ -9,28 +9,33 @@ Tiny macOS menu-bar dictation app using Apple native on-device speech.
 - Caps Lock is captured when recording starts; when it is on, the final transcript is pasted in uppercase.
 - Dictation temporarily uses the clipboard, then restores its previous contents after a short delay. Any newer copy you make is preserved. Apps that take longer than half a second to read a paste may need you to dictate again.
 - Uses macOS 26 `SpeechAnalyzer` + `DictationTranscriber`.
+- Uses the current macOS keyboard/input source to choose the speech language at recording start. Switch to a Simplified Chinese input method with `Control+Space` before recording to dictate Mandarin; English is the fallback.
+- Prepares English and Simplified Chinese speech assets in the background after launch so recording can start promptly.
 - The menu-bar icon changes color and symbol for ready, hotkey, preparing, recording, finishing, pasting, finished, and error states.
 
-## Spoken emojis
+## Spoken formatting and emoji
 
-Say **“insert [description] emoji”** anywhere in your dictation. SayType converts the
-command after recording finishes, before pasting:
+SayType enables Apple's native emoji recognition and automatic punctuation.
+Say **“new line”** for a line break and **“new paragraph”** for a blank line.
+Whitespace from the recognizer, including tabs and leading/trailing line breaks,
+is preserved through transcription, vocabulary replacements, and paste.
+Everything is pasted as plain Unicode text, with no rich-text formatting.
 
-- “See you in Taiwan insert Taiwan emoji” → “See you in Taiwan 🇹🇼”
-- “Great work insert celebration emoji” → “Great work 🎉”
-- “Thanks insert thumbs up emoji” → “Thanks 👍”
-- “insert thumbs up medium skin tone emoji” → “👍🏽”
+English examples verified with Apple's on-device recognizer:
 
-Names, country names, everyday aliases and search keywords work; you don't need an
-emoji code. Ambiguous descriptions automatically use the best match, without a
-picker. Small spelling/recognition errors are tolerated. Commands without a useful
-match stay as spoken text. Say **“literal insert Taiwan emoji”** to paste the words
-“insert Taiwan emoji” instead. The command and search descriptions currently use English.
+- “Taiwan emoji” or “Taiwanese flag emoji” → 🇹🇼
+- “smiley emoji” → 😊
+- “smiling emoji” → 🙂
+- “laughing emoji” → 😆
+- “face with tears of joy emoji” → 😂
+- “thumbs up emoji” → 👍
 
-Search runs entirely offline against 3,781 fully qualified Unicode Emoji 16.0
-sequences, with English names and keywords from CLDR 46. Personal vocabulary stays
-in your local dictionary. The catalog ships with the Unicode license; regenerate it
-with `python3 scripts/generate-emoji-catalog.py` (requires internet access).
+Use these native names without the old “insert” prefix. The custom fuzzy emoji
+parser and catalog have been removed. Wording matters: “Taiwan flag emoji” was
+left as words in testing, while the two alternatives above produced the flag.
+Recognition and command coverage depend on Apple's language and OS support;
+the complete system Dictation command list is not guaranteed by the speech API.
+Preserving a tab character does not move focus or send a Tab keystroke.
 
 ## Build
 

@@ -26,7 +26,7 @@ final class StatusItemController: NSObject {
         button.image = icon(for: state)
         button.imagePosition = .imageOnly
         button.imageScaling = .scaleProportionallyUpOrDown
-        button.contentTintColor = nil
+        button.contentTintColor = tintColor(for: state)
         button.toolTip = "SayType: \(state.statusText)"
         statusMenuItem.title = "SayType: \(state.statusText)"
     }
@@ -72,6 +72,23 @@ final class StatusItemController: NSObject {
         image?.isTemplate = true
         image?.size = iconSize
         return image
+    }
+
+    private func tintColor(for state: SayTypeState) -> NSColor? {
+        switch state {
+        case .idle:
+            nil
+        case .hotkeyReceived, .preparing, .recording:
+            .systemOrange
+        case .transcribing:
+            .systemBlue
+        case .pasting:
+            .systemPurple
+        case .finished:
+            .systemGreen
+        case .failed:
+            .systemRed
+        }
     }
 
     @objc private func toggle() {

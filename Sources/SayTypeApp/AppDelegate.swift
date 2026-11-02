@@ -6,6 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItemController: StatusItemController?
     private var hotKeyRegistrar: HotKeyRegistrar?
     private var coordinator: DictationCoordinator?
+    private var assetPrewarmTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppLog.write("app launched")
@@ -41,9 +42,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.coordinator = coordinator
 
         PermissionPrompter.promptForAccessibility()
+        assetPrewarmTask = Task {
+            await SpeechAssetPrewarmer.prewarmDefaultLocales()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        assetPrewarmTask?.cancel()
         AppLog.write("app terminating")
     }
 }

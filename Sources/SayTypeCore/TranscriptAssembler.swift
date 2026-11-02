@@ -7,19 +7,17 @@ public struct TranscriptAssembler: Equatable, Sendable {
     public init() {}
 
     public var text: String {
-        normalize(([finalizedSegments.joined(separator: " "), volatileText])
-            .filter { !$0.isEmpty }
-            .joined(separator: " "))
+        // Dictation results carry their own spacing, including between segments.
+        // Adding separators would corrupt paragraphs, punctuation and unspaced text.
+        finalizedSegments.joined() + volatileText
     }
 
     public mutating func accept(text rawText: String, isFinal: Bool) {
-        let cleaned = normalize(rawText)
-        guard !cleaned.isEmpty else { return }
         if isFinal {
-            finalizedSegments.append(cleaned)
+            finalizedSegments.append(rawText)
             volatileText = ""
         } else {
-            volatileText = cleaned
+            volatileText = rawText
         }
     }
 

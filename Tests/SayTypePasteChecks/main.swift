@@ -30,6 +30,13 @@ struct SayTypePasteChecks {
         }.copyAndPaste("Dictation")
         try expect(board.string(forType: .string) == "Previously copied text", "Dictation overwrote the user's clipboard")
 
+        let plainTranscript = "First.\n\nSecond.\n🇹🇼 😃 😂\t  End.\n"
+        try await service {
+            try expect(board.string(forType: .string) == plainTranscript, "Preserve whitespace and Unicode through paste")
+            try expect(board.pasteboardItems?.first?.types == [.string], "Dictation must publish only plain text")
+        }.copyAndPaste(plainTranscript)
+        try expect(board.string(forType: .string) == "Previously copied text", "Restore clipboard after multiline paste")
+
         let richText = Data("{\\rtf1 Previously copied text}".utf8)
         let first = NSPasteboardItem()
         first.setString("Previously copied text", forType: .string)
@@ -103,6 +110,6 @@ struct SayTypePasteChecks {
             throw CheckError.failed("Expected clipboard change error")
         } catch PasteError.clipboardChanged {}
         try expect(board.string(forType: .string) == "Copied during preparation", "Preserve newer copies made before Cmd+V")
-        print("SayTypePasteChecks: 9 checks passed")
+        print("SayTypePasteChecks: 10 checks passed")
     }
 }

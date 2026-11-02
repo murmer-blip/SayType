@@ -72,10 +72,8 @@ BIN_DIR="$(swift build -c "$CONFIGURATION" --show-bin-path)"
 mkdir -p "$MACOS"
 rm -rf "$CONTENTS/_CodeSignature"
 cp "$BIN_DIR/SayType" "$MACOS/SayType"
-RESOURCE_BUNDLE="SayType_SayTypeCore.bundle"
-mkdir -p "$CONTENTS/Resources"
-rm -rf "$CONTENTS/Resources/$RESOURCE_BUNDLE"
-cp -R "$BIN_DIR/$RESOURCE_BUNDLE" "$CONTENTS/Resources/$RESOURCE_BUNDLE"
+# Remove the obsolete custom emoji catalog when upgrading an existing install.
+rm -rf "$CONTENTS/Resources/SayType_SayTypeCore.bundle"
 chmod +x "$MACOS/SayType"
 
 cat > "$CONTENTS/Info.plist" <<'PLIST'

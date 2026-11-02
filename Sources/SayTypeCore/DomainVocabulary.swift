@@ -51,13 +51,13 @@ public struct DomainVocabulary: Codable, Equatable, Sendable {
     }
 
     public func rewrite(_ text: String) -> String {
-        var rewritten = normalize(text)
+        var rewritten = text
         for term in terms {
             for phrase in term.replacements.sorted(by: shouldPreferForReplacement) {
                 rewritten = replace(phrase: phrase, with: term.text, in: rewritten)
             }
         }
-        return normalize(rewritten)
+        return rewritten
     }
 
     private func appendUniqueHint(_ hint: String, to hints: inout [String], seen: inout Set<String>) {
@@ -85,7 +85,8 @@ public struct DomainVocabulary: Codable, Equatable, Sendable {
 
         let body = tokens
             .map(NSRegularExpression.escapedPattern(for:))
-            .joined(separator: #"\s+"#)
+            // Match horizontal spaces only; never consume a line break or tab.
+            .joined(separator: #"\p{Zs}+"#)
         let pattern = #"(?i)(?<![\p{L}\p{N}_])"# + body + #"(?![\p{L}\p{N}_])"#
         guard let expression = try? NSRegularExpression(pattern: pattern) else {
             return text

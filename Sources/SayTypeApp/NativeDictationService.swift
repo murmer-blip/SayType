@@ -46,7 +46,7 @@ final class NativeDictationService {
         vocabulary = VocabularyStore.load()
 
         let locale = await preferredLocale()
-        let transcriber = DictationTranscriber(locale: locale, preset: .progressiveLongDictation)
+        let transcriber = DictationTranscriber(locale: locale, preset: DictationConfiguration.preset)
         let modules: [any SpeechModule] = [transcriber]
         try await ensureAssets(for: modules)
 
@@ -108,7 +108,9 @@ final class NativeDictationService {
 
         try await analyzer?.finalizeAndFinishThroughEndOfInput()
         try await analysisTask?.value
-        resultsTask?.cancel()
+        // Finalization closes the result sequence. Drain it before reading the text
+        // so the last final result (including whitespace/emoji revisions) is kept.
+        await resultsTask?.value
 
         let text = currentText
         clearSession()
@@ -150,14 +152,12 @@ final class NativeDictationService {
     }
 
     private func preferredLocale() async -> Locale {
-        let requested = Locale.current
-        if let supported = await DictationTranscriber.supportedLocale(equivalentTo: requested) {
-            return supported
-        }
-        if let english = await DictationTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en_US")) {
-            return english
-        }
-        return requested
+        let inputSource = KeyboardInputSourceSnapshot.current()
+        let (locale, preference) = await SpeechLocaleResolver.preferredLocale(for: inputSource)
+        AppLog.write(
+            "speech locale \(locale.identifier) preference=\(preference.displayName) inputSource=\(inputSource.logDescription)"
+        )
+        return locale
     }
 
     private func ensureAssets(for modules: [any SpeechModule]) async throws {
@@ -165,10 +165,12 @@ final class NativeDictationService {
         case .installed:
             return
         case .supported, .downloading:
+            AppLog.write("speech assets installing before recording")
             guard let request = try await AssetInventory.assetInstallationRequest(supporting: modules) else {
                 return
             }
             try await request.downloadAndInstall()
+            AppLog.write("speech assets installed before recording")
         case .unsupported:
             throw DictationError.assetUnavailable
         @unknown default:

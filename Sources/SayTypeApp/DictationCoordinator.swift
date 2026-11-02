@@ -77,7 +77,7 @@ final class DictationCoordinator {
             publish(.transcribing(partialText: partial))
             let transcript = try await dictationService.stop()
             let text = TranscriptCapitalization.applyingCapsLock(
-                to: TranscriptEmoji.rewrite(transcript),
+                to: transcript,
                 enabled: capsLockEnabledAtRecordingStart
             )
             capsLockEnabledAtRecordingStart = false

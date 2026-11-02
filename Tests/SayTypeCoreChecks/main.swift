@@ -4,9 +4,9 @@ import SayTypeCore
 @main
 struct SayTypeCoreChecks {
     static func main() {
-        EmojiChecks.run()
         checkTranscriptAssemblerReplacesVolatileTextUntilFinalized()
         checkTranscriptAssemblerKeepsFinalSegmentsAndCurrentVolatileTail()
+        checkTranscriptPreservesNativeText()
         checkDomainVocabularyHasNoPublicBuiltInTerms()
         checkDomainVocabularyRewritesConfiguredPhrases()
         checkDomainVocabularyDecodesLocalJSONDefaults()
@@ -16,13 +16,17 @@ struct SayTypeCoreChecks {
         checkMenuToggleStartsWithoutHotKeyFeedback()
         checkBusyToggleStatesIgnoreRepeatedToggle()
         checkDefaultHotKeyUsesOptionSpace()
+        checkSpeechLocaleUsesSimplifiedChineseForHansKeyboard()
+        checkSpeechLocaleUsesSimplifiedChineseForChineseRegionKeyboard()
+        checkSpeechLocaleUsesEnglishForEnglishKeyboard()
+        checkSpeechLocaleFallsBackToEnglishWithoutKeyboardLanguage()
         checkCapsLockUppercasesTranscript()
         checkCapsLockOffPreservesTranscript()
         checkAudioInputSelectorPrefersBuiltInMicOverDefaultBluetooth()
         checkAudioInputSelectorFallsBackToDefaultPhysicalInput()
         checkAudioInputSelectorIgnoresOutputOnlyDevices()
         checkAudioInputSelectorUsesVirtualOnlyAsLastResort()
-        print("SayTypeCoreChecks: 17 checks passed")
+        print("SayTypeCoreChecks: all checks passed")
     }
 
     private static func checkTranscriptAssemblerReplacesVolatileTextUntilFinalized() {
@@ -42,9 +46,47 @@ struct SayTypeCoreChecks {
         var assembler = TranscriptAssembler()
 
         assembler.accept(text: "hello world", isFinal: true)
-        assembler.accept(text: "from say type", isFinal: false)
+        assembler.accept(text: " from say type", isFinal: false)
 
         expect(assembler.text == "hello world from say type")
+    }
+
+    private static func checkTranscriptPreservesNativeText() {
+        let vocabulary = DomainVocabulary(terms: [
+            .init(text: "ProjectTerm", replacements: ["project term"]),
+        ])
+        for input in ["\nFirst.\n\nSecond.\n", "A\tB  C", "\n\n", " 🇹🇼 😃 😂 ", "中文没有空格"] {
+            var assembler = TranscriptAssembler()
+            assembler.accept(text: input, isFinal: false)
+            expect(assembler.text == input)
+            assembler.accept(text: input, isFinal: true)
+            expect(vocabulary.rewrite(assembler.text) == input)
+            expect(DomainVocabulary().rewrite(assembler.text) == input)
+            expect(TranscriptCapitalization.applyingCapsLock(to: assembler.text, enabled: false) == input)
+        }
+        var assembler = TranscriptAssembler()
+        for segment in ["First.", "\n\n", "Second", ".", "\n", "🇹🇼", " 😃", " 😂", "\t", "中文", "没有空格"] {
+            assembler.accept(text: segment, isFinal: true)
+        }
+        expect(assembler.text == "First.\n\nSecond.\n🇹🇼 😃 😂\t中文没有空格")
+        assembler.accept(text: "stale", isFinal: false)
+        assembler.accept(text: "", isFinal: false)
+        expect(!assembler.text.contains("stale"))
+        assembler.accept(text: "stale", isFinal: false)
+        assembler.accept(text: "", isFinal: true)
+        expect(!assembler.text.contains("stale"))
+        assembler.reset()
+        expect(assembler.text.isEmpty)
+        assembler.accept(text: "First.", isFinal: true)
+        assembler.accept(text: " Taiwan emoji", isFinal: false)
+        expect(assembler.text == "First. Taiwan emoji")
+        assembler.accept(text: "\n\n🇹🇼", isFinal: true)
+        expect(assembler.text == "First.\n\n🇹🇼")
+        expect(vocabulary.rewrite("project term\n\nproject  term") == "ProjectTerm\n\nProjectTerm")
+        for separator in ["\n", "\r\n", "\n\n", "\t", "\u{2028}", "\u{2029}"] {
+            let input = "project" + separator + "term"
+            expect(vocabulary.rewrite(input) == input)
+        }
     }
 
     private static func checkDomainVocabularyHasNoPublicBuiltInTerms() {
@@ -115,6 +157,32 @@ struct SayTypeCoreChecks {
         expect(SayTypeDefaults.hotKey.displayName == "Option+Space")
         expect(SayTypeDefaults.hotKey.carbonKeyCode == 49)
         expect(SayTypeDefaults.hotKey.carbonModifiers == 0x0800)
+    }
+
+    private static func checkSpeechLocaleUsesSimplifiedChineseForHansKeyboard() {
+        let preference = SpeechLocalePreference.keyboardInputSource(languages: ["zh-Hans", "en"])
+
+        expect(preference == .simplifiedChinese)
+        expect(preference.localeIdentifiers.first == "zh_CN")
+    }
+
+    private static func checkSpeechLocaleUsesSimplifiedChineseForChineseRegionKeyboard() {
+        let preference = SpeechLocalePreference.keyboardInputSource(languages: ["zh_CN"])
+
+        expect(preference == .simplifiedChinese)
+        expect(preference.localeIdentifiers.contains("zh_Hans"))
+    }
+
+    private static func checkSpeechLocaleUsesEnglishForEnglishKeyboard() {
+        let preference = SpeechLocalePreference.keyboardInputSource(languages: ["en", "zh-Hans"])
+
+        expect(preference == .english)
+        expect(preference.localeIdentifiers.first == "en_US")
+    }
+
+    private static func checkSpeechLocaleFallsBackToEnglishWithoutKeyboardLanguage() {
+        expect(SpeechLocalePreference.keyboardInputSource(languages: []) == .english)
+        expect(SpeechLocalePreference.keyboardInputSource(languages: [""]) == .english)
     }
 
     private static func checkCapsLockUppercasesTranscript() {
