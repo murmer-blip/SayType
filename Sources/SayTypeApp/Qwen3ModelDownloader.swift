@@ -267,12 +267,23 @@ final class Qwen3ModelDownloader {
 
         var hasher = SHA256()
         var totalRead: Int64 = 0
-        while true {
-            try Task.checkCancellation()
-            guard let chunk = try? handle.read(upToCount: verificationChunkSize) else { return false }
-            if chunk.isEmpty { break }
-            hasher.update(data: chunk)
-            totalRead += Int64(chunk.count)
+        do {
+            while true {
+                try Task.checkCancellation()
+                let bytesRead: Int = try autoreleasepool {
+                    guard let chunk = try handle.read(upToCount: verificationChunkSize), !chunk.isEmpty else {
+                        return 0
+                    }
+                    hasher.update(data: chunk)
+                    return chunk.count
+                }
+                if bytesRead == 0 { break }
+                totalRead += Int64(bytesRead)
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return false
         }
         guard totalRead == expectedBytes else { return false }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined() == expectedSHA256.lowercased()
