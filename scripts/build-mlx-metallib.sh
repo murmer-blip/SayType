@@ -7,37 +7,21 @@ PINNED_MLX_SWIFT_VERSION="0.33.1"
 METAL_DIR="${1:-${MLX_METAL_DIR:-$ROOT_DIR/.build/checkouts/mlx-swift/Source/Cmlx/mlx-generated/metal}}"
 CACHE_ROOT="${MLX_METALLIB_CACHE_DIR:-$ROOT_DIR/.build/mlx-metallib-cache}"
 
-XCODE_DEV_DIR="/Applications/Xcode.app/Contents/Developer"
+find_metal_tools() {
+  METAL_BIN="$(xcrun -sdk macosx --find metal 2>/dev/null || true)"
+  METALLIB_BIN="$(xcrun -sdk macosx --find metallib 2>/dev/null || true)"
+  [[ -n "$METAL_BIN" && -n "$METALLIB_BIN" ]] && "$METAL_BIN" --version >/dev/null 2>&1
+}
 
-if ! xcrun -sdk macosx --find metal >/dev/null 2>&1; then
-  if [[ -d "$XCODE_DEV_DIR" ]]; then
-    export DEVELOPER_DIR="$XCODE_DEV_DIR"
-  fi
-fi
-
-METAL_BIN=""
-METALLIB_BIN=""
-
-if ! METAL_BIN="$(xcrun -sdk macosx --find metal 2>/dev/null)" || [[ -z "$METAL_BIN" ]] \
-   || ! METALLIB_BIN="$(xcrun -sdk macosx --find metallib 2>/dev/null)" || [[ -z "$METALLIB_BIN" ]]; then
-  cat >&2 <<'EOF'
-error: Metal shader compiler (`metal` / `metallib`) not found via `xcrun -sdk macosx`.
-Install Xcode's Metal Toolchain component and retry:
-  DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -downloadComponent MetalToolchain
-EOF
-  exit 1
-fi
-
-if ! "$METAL_BIN" --version >/dev/null 2>&1; then
+if ! find_metal_tools; then
+  XCODE_DEV_DIR="/Applications/Xcode.app/Contents/Developer"
   if [[ -d "$XCODE_DEV_DIR" && "${DEVELOPER_DIR:-}" != "$XCODE_DEV_DIR" ]]; then
     export DEVELOPER_DIR="$XCODE_DEV_DIR"
-    METAL_BIN="$(xcrun -sdk macosx --find metal 2>/dev/null || printf '%s' "$METAL_BIN")"
-    METALLIB_BIN="$(xcrun -sdk macosx --find metallib 2>/dev/null || printf '%s' "$METALLIB_BIN")"
   fi
-  if ! "$METAL_BIN" --version >/dev/null 2>&1; then
+  if ! find_metal_tools; then
     cat >&2 <<'EOF'
-error: Metal toolchain is not installed or failed to run (`metal --version`).
-Run:
+error: Metal shader toolchain (`metal` / `metallib`) is unavailable via `xcrun -sdk macosx`.
+Install Xcode's Metal Toolchain component and retry:
   DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -downloadComponent MetalToolchain
 EOF
     exit 1

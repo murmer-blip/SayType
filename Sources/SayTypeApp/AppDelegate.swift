@@ -7,35 +7,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItemController: StatusItemController?
     private var hotKeyRegistrar: HotKeyRegistrar?
     private var coordinator: DictationCoordinator?
-    private let modelDownloader = Qwen3ModelDownloader()
-    #if SAYTYPE_MLX
-    private var bilingualService: BilingualDictationService?
-    #endif
     private var applePrewarmTask: Task<Void, Never>?
-    private var bilingualPrewarmTask: Task<Void, Never>?
     private let walkthroughController = WalkthroughController()
     private var accessibilityTimer: Timer?
 
+    #if SAYTYPE_MLX
+    private let modelDownloader = Qwen3ModelDownloader()
+    private var bilingualService: BilingualDictationService?
+    private var bilingualLifecycleTask: Task<Void, Never>?
+    private var isRemovingBilingualModel = false
+    private var pendingAlert: (title: String, message: String)?
+    #endif
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppLog.write("app launched")
-        Qwen3ModelDownloader.sweepStaleStagingDirectories()
-
         let statusItemController = StatusItemController()
-        let modelDownloader = self.modelDownloader
 
         #if SAYTYPE_MLX
+        Qwen3ModelDownloader.sweepStaleStagingDirectories()
+        let modelDownloader = self.modelDownloader
         let bilingualService = BilingualDictationService()
         self.bilingualService = bilingualService
         let coordinator = DictationCoordinator(
             bilingualService: bilingualService,
             isBilingualModelInstalled: { modelDownloader.isModelInstalled },
-            stateChanged: { [weak statusItemController] state in
+            stateChanged: { [weak self, weak statusItemController] state in
                 statusItemController?.render(state)
+                if !state.isBusy {
+                    self?.presentPendingAlertIfNeeded()
+                }
             }
         )
         #else
         let coordinator = DictationCoordinator(
-            isBilingualModelInstalled: { false },
             stateChanged: { [weak statusItemController] state in
                 statusItemController?.render(state)
             }
@@ -49,27 +53,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.handleModeChanged(to: newMode)
         }
 
-        statusItemController.isBilingualModelInstalledProvider = { [weak self] in
-            self?.modelDownloader.isModelInstalled ?? false
-        }
-        statusItemController.setMode(coordinator.currentMode)
-        statusItemController.setBilingualModelInstalled(modelDownloader.isModelInstalled)
-        statusItemController.setDownloadState(modelDownloader.state)
-
         statusItemController.onToggle = { [weak coordinator] in
             coordinator?.toggle()
-        }
-        statusItemController.onSelectMode = { [weak coordinator] mode in
-            _ = coordinator?.setMode(mode)
-        }
-        statusItemController.onStartBilingualDownload = { [weak self] in
-            self?.startBilingualDownload()
-        }
-        statusItemController.onCancelBilingualDownload = { [weak self] in
-            self?.modelDownloader.cancelDownload()
-        }
-        statusItemController.onRemoveBilingualModel = { [weak self] in
-            self?.removeBilingualModel()
         }
         statusItemController.onRequestPermissions = { [weak self] in
             Task { [weak self] in
@@ -83,17 +68,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             await self?.requestPermissions() ?? "Please reopen SayType."
         }
 
+        #if SAYTYPE_MLX
+        statusItemController.isBilingualModelInstalledProvider = { [weak self] in
+            self?.modelDownloader.isModelInstalled ?? false
+        }
+        statusItemController.setMode(coordinator.currentMode)
+        statusItemController.setBilingualModelInstalled(modelDownloader.isModelInstalled)
+        statusItemController.setDownloadState(modelDownloader.state)
+        statusItemController.onSelectMode = { [weak self, weak coordinator] mode in
+            guard self?.isRemovingBilingualModel == false else { return }
+            _ = coordinator?.setMode(mode)
+        }
+        statusItemController.onStartBilingualDownload = { [weak self] in
+            self?.startBilingualDownload()
+        }
+        statusItemController.onCancelBilingualDownload = { [weak self] in
+            self?.modelDownloader.cancelDownload()
+        }
+        statusItemController.onRemoveBilingualModel = { [weak self] in
+            self?.removeBilingualModel()
+        }
+        statusItemController.onBilingualModelMissing = { [weak coordinator] in
+            coordinator?.fallbackToAppleIfBilingualModelMissing()
+        }
+
         modelDownloader.onStateChange = { [weak self] downloadState in
             guard let self else { return }
             self.statusItemController?.setDownloadState(downloadState)
             self.statusItemController?.setBilingualModelInstalled(self.modelDownloader.isModelInstalled)
             if case let .failed(message) = downloadState {
-                self.statusItemController?.showError(
+                self.presentOrDeferError(
                     title: "Couldn’t download Bilingual speech model",
                     message: message
                 )
             }
         }
+        #endif
 
         self.statusItemController = statusItemController
         self.coordinator = coordinator
@@ -113,40 +123,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func startStartupPrewarm(for mode: DictationMode) {
         switch mode {
         case .appleFollowKeyboard:
-            startApplePrewarm(for: .appleFollowKeyboard)
+            startApplePrewarm()
         case .bilingual:
-            startApplePrewarm(for: .bilingual)
+            #if SAYTYPE_MLX
             if modelDownloader.isModelInstalled {
-                startBilingualPrewarm()
+                scheduleBilingualLifecycle()
             }
+            #endif
         }
     }
 
     private func handleModeChanged(to newMode: DictationMode) {
+        #if SAYTYPE_MLX
         statusItemController?.setMode(newMode)
         statusItemController?.setBilingualModelInstalled(modelDownloader.isModelInstalled)
+        #endif
 
         switch newMode {
         case .appleFollowKeyboard:
-            cancelBilingualPrewarm()
             #if SAYTYPE_MLX
-            if let service = bilingualService {
-                Task { await service.unload(reason: "mode_switch") }
-            }
+            scheduleBilingualLifecycle()
             #endif
-            startApplePrewarm(for: .appleFollowKeyboard)
+            startApplePrewarm()
         case .bilingual:
             cancelApplePrewarm()
+            #if SAYTYPE_MLX
             if modelDownloader.isModelInstalled {
-                startBilingualPrewarm()
+                scheduleBilingualLifecycle()
             }
+            #endif
         }
     }
 
-    private func startApplePrewarm(for mode: DictationMode) {
+    private func startApplePrewarm() {
         cancelApplePrewarm()
         applePrewarmTask = Task {
-            await SpeechAssetPrewarmer.prewarmIfNeeded(for: mode)
+            await SpeechAssetPrewarmer.prewarmIfNeeded(for: .appleFollowKeyboard)
         }
     }
 
@@ -155,19 +167,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         applePrewarmTask = nil
     }
 
-    private func startBilingualPrewarm() {
-        cancelBilingualPrewarm()
-        #if SAYTYPE_MLX
-        guard let service = bilingualService else { return }
-        bilingualPrewarmTask = Task {
-            await service.prewarmInBackground()
+    #if SAYTYPE_MLX
+    private func scheduleBilingualLifecycle() {
+        let previousTask = bilingualLifecycleTask
+        previousTask?.cancel()
+        bilingualLifecycleTask = Task { @MainActor [weak self] in
+            await previousTask?.value
+            guard !Task.isCancelled,
+                  let self,
+                  let coordinator = self.coordinator,
+                  let service = self.bilingualService else {
+                return
+            }
+            switch coordinator.currentMode {
+            case .appleFollowKeyboard:
+                await service.unload(reason: "mode_switch")
+            case .bilingual:
+                guard self.modelDownloader.isModelInstalled else { return }
+                await service.prewarmInBackground()
+            }
         }
-        #endif
-    }
-
-    private func cancelBilingualPrewarm() {
-        bilingualPrewarmTask?.cancel()
-        bilingualPrewarmTask = nil
     }
 
     private func startBilingualDownload() {
@@ -179,7 +198,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func removeBilingualModel() {
-        Task { @MainActor [weak self] in
+        guard !isRemovingBilingualModel,
+              let coordinator,
+              !coordinator.isBusy else {
+            return
+        }
+        isRemovingBilingualModel = true
+        statusItemController?.setRemovingBilingualModel(true)
+
+        if coordinator.currentMode == .bilingual {
+            _ = coordinator.setMode(.appleFollowKeyboard)
+        }
+
+        let previousTask = bilingualLifecycleTask
+        bilingualLifecycleTask = Task { @MainActor [weak self] in
+            defer {
+                self?.isRemovingBilingualModel = false
+                self?.statusItemController?.setRemovingBilingualModel(false)
+            }
+            await previousTask?.value
             guard let self,
                   let coordinator = self.coordinator,
                   !coordinator.isBusy,
@@ -187,22 +224,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
 
-            self.cancelBilingualPrewarm()
-            #if SAYTYPE_MLX
             await self.bilingualService?.unload(reason: "model_removed")
-            #endif
+            guard !coordinator.isBusy,
+                  coordinator.currentMode == .appleFollowKeyboard else {
+                return
+            }
 
             do {
                 try self.modelDownloader.removeInstalledModel()
                 self.statusItemController?.setBilingualModelInstalled(self.modelDownloader.isModelInstalled)
             } catch {
-                self.statusItemController?.showError(
+                self.presentOrDeferError(
                     title: "Couldn’t remove Bilingual speech model",
                     message: error.localizedDescription
                 )
             }
         }
     }
+
+    private func presentOrDeferError(title: String, message: String) {
+        if coordinator?.isBusy == true {
+            pendingAlert = (title: title, message: message)
+            return
+        }
+        statusItemController?.showError(title: title, message: message)
+    }
+
+    private func presentPendingAlertIfNeeded() {
+        guard coordinator?.isBusy != true, let alert = pendingAlert else { return }
+        pendingAlert = nil
+        statusItemController?.showError(title: alert.title, message: alert.message)
+    }
+    #endif
 
     @discardableResult
     private func registerHotKeyIfTrusted() -> String? {
@@ -242,11 +295,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         cancelApplePrewarm()
-        cancelBilingualPrewarm()
         #if SAYTYPE_MLX
-        if let service = bilingualService {
-            Task { await service.unload(reason: "app_terminate") }
-        }
+        bilingualLifecycleTask?.cancel()
+        bilingualLifecycleTask = nil
         #endif
         AppLog.write("app terminating")
         accessibilityTimer?.invalidate()

@@ -5,6 +5,7 @@ public enum SayTypeState: Equatable, Sendable {
     case hotkeyReceived
     case preparing
     case recording(partialText: String)
+    case loadingModel
     case transcribing(partialText: String)
     case pasting(text: String)
     case finished(text: String)
@@ -14,7 +15,7 @@ public enum SayTypeState: Equatable, Sendable {
         switch self {
         case .idle, .finished, .failed:
             false
-        case .hotkeyReceived, .preparing, .recording, .transcribing, .pasting:
+        case .hotkeyReceived, .preparing, .recording, .loadingModel, .transcribing, .pasting:
             true
         }
     }
@@ -29,6 +30,8 @@ public enum SayTypeState: Equatable, Sendable {
             "Preparing speech model"
         case let .recording(partialText):
             partialText.isEmpty ? "Recording" : "Recording: \(partialText)"
+        case .loadingModel:
+            "Loading model…"
         case let .transcribing(partialText):
             partialText.isEmpty ? "Finishing transcript" : "Finishing: \(partialText)"
         case .pasting:
@@ -55,7 +58,7 @@ public extension SayTypeState {
             fromHotKey ? .showHotKeyThenStart : .start
         case .recording:
             .stop
-        case .hotkeyReceived, .preparing, .transcribing, .pasting:
+        case .hotkeyReceived, .preparing, .loadingModel, .transcribing, .pasting:
             .ignore
         }
     }

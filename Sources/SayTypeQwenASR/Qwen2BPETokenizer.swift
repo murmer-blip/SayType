@@ -216,10 +216,6 @@ public final class Qwen2BPETokenizer: Sendable {
         self.eosTokenIds = eos
     }
 
-    public func tokenId(forAddedToken content: String) -> Int? {
-        addedTokenByContent[content]
-    }
-
     public func encode(_ text: String) -> [Int] {
         guard !text.isEmpty else { return [] }
         var ids: [Int] = []

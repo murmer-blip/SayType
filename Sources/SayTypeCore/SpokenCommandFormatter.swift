@@ -45,9 +45,6 @@ public enum SpokenCommandFormatter {
         return (lookup, try! NSRegularExpression(pattern: "(?i)(?:\(pattern))"))
     }()
 
-    private static let literalEmojiSuffixRegex = try! NSRegularExpression(
-        pattern: "(?i)(?:\\p{Zs}+emojis?(?!\(DomainVocabulary.nonCJKWordCharacterClass))|\\p{Zs}*(?:表情符号|表情))"
-    )
     private static let clausePunctuation: Set<Character> = [",", ".", "!", "?", ";", ":", "，", "。", "！", "？", "；", "："]
     private static let fullWidthCJKPunctuation: Set<Character> = ["，", "。", "！", "？", "；", "：", "）"]
     private static let noSpaceBeforeOpening: Set<Character> = [
@@ -93,23 +90,6 @@ public enum SpokenCommandFormatter {
         }
         output.append(contentsOf: text[cursor...])
         return output
-    }
-
-    static func matchLiteralSpokenCommand(in text: String, startingAt start: String.Index) -> String.Index? {
-        guard let match = table.regex.firstMatch(in: text, options: [.anchored], range: NSRange(start..<text.endIndex, in: text)),
-              let range = Range(match.range, in: text) else { return nil }
-        if let last = text[range].unicodeScalars.last, !isCJKScriptScalar(last),
-           range.upperBound < text.endIndex,
-           let next = text[range.upperBound...].unicodeScalars.first,
-           !isCJKScriptScalar(next), next == "_" || CharacterSet.alphanumerics.contains(next) {
-            return nil
-        }
-        var end = range.upperBound
-        if let suffix = literalEmojiSuffixRegex.firstMatch(in: text, options: [.anchored], range: NSRange(end..<text.endIndex, in: text)),
-           let suffixRange = Range(suffix.range, in: text) {
-            end = suffixRange.upperBound
-        }
-        return end
     }
 
     private static func apply(
@@ -166,7 +146,7 @@ public enum SpokenCommandFormatter {
         guard let lastChar = output.last else { return false }
         if fullWidthCJKPunctuation.contains(lastChar) { return true }
         guard let lastScalar = output.unicodeScalars.last else { return false }
-        return isCJKScriptScalar(lastScalar) || lastScalar == BilingualTranscriptPostProcessor.cjkLiteralClosingSentinel
+        return isCJKScriptScalar(lastScalar)
     }
 
     private static func hasLeftBoundary(in output: String) -> Bool {

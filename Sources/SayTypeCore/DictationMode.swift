@@ -42,7 +42,6 @@ public enum Qwen3ModelManifest {
     public static let defaultBaseURLString =
         "https://huggingface.co/mlx-community/Qwen3-ASR-0.6B-4bit/resolve/\(pinnedCommit)"
     public static let defaultBaseURL = URL(string: defaultBaseURLString)!
-    public static let modelBaseURLOverrideKey = "saytype.modelBaseURL"
 
     public static let files: [Qwen3ModelFileSpec] = [
         Qwen3ModelFileSpec(
@@ -75,33 +74,8 @@ public enum Qwen3ModelManifest {
     public static let totalBytes: Int64 = 712_705_305
     public static let minimumFreeDiskBytes: Int64 = 1_500_000_000
 
-    public static func baseURL(in defaults: UserDefaults = .standard) -> URL {
-        guard let rawOverride = defaults.string(forKey: modelBaseURLOverrideKey),
-              let validated = validatedBaseURL(from: rawOverride) else {
-            return defaultBaseURL
-        }
-        return validated
-    }
-
-    public static func validatedBaseURL(from rawValue: String) -> URL? {
-        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let components = URLComponents(string: trimmed),
-              let scheme = components.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              let host = components.host,
-              !host.isEmpty,
-              let url = components.url else {
-            return nil
-        }
-        return url
-    }
-
-    public static func downloadURL(
-        for file: Qwen3ModelFileSpec,
-        in defaults: UserDefaults = .standard
-    ) -> URL {
-        baseURL(in: defaults).appendingPathComponent(file.filename, isDirectory: false)
+    public static func fileURL(for file: Qwen3ModelFileSpec) -> URL {
+        defaultBaseURL.appendingPathComponent(file.filename, isDirectory: false)
     }
 
     public static func defaultModelsDirectory(fileManager: FileManager = .default) -> URL {
@@ -116,13 +90,19 @@ public enum Qwen3ModelManifest {
             .appendingPathComponent("models", isDirectory: true)
     }
 
-    public static func defaultModelDirectory(fileManager: FileManager = .default) -> URL {
-        defaultModelsDirectory(fileManager: fileManager)
+    public static func modelDirectory(
+        in modelsDirectory: URL? = nil,
+        fileManager: FileManager = .default
+    ) -> URL {
+        (modelsDirectory ?? defaultModelsDirectory(fileManager: fileManager))
             .appendingPathComponent(modelDirectoryName, isDirectory: true)
     }
 
-    public static func defaultStagingDirectory(fileManager: FileManager = .default) -> URL {
-        defaultModelsDirectory(fileManager: fileManager)
+    public static func stagingDirectory(
+        in modelsDirectory: URL? = nil,
+        fileManager: FileManager = .default
+    ) -> URL {
+        (modelsDirectory ?? defaultModelsDirectory(fileManager: fileManager))
             .appendingPathComponent(stagingDirectoryName, isDirectory: true)
     }
 
@@ -130,7 +110,7 @@ public enum Qwen3ModelManifest {
         at directory: URL? = nil,
         fileManager: FileManager = .default
     ) -> Bool {
-        let targetDirectory = directory ?? defaultModelDirectory(fileManager: fileManager)
+        let targetDirectory = directory ?? modelDirectory(fileManager: fileManager)
         return files.allSatisfy { spec in
             let fileURL = targetDirectory.appendingPathComponent(spec.filename, isDirectory: false)
             guard let attributes = try? fileManager.attributesOfItem(atPath: fileURL.path),

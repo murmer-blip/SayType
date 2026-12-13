@@ -67,20 +67,8 @@ public struct DomainVocabulary: Codable, Equatable, Sendable {
         return hints
     }
 
-    public func bilingualContextPrompt(verbatimCue: String? = nil) -> String {
-        let cleanedCue = verbatimCue.map(normalize) ?? ""
-        let hints = bilingualPromptHints.joined(separator: ", ")
-
-        switch (cleanedCue.isEmpty, hints.isEmpty) {
-        case (true, true):
-            return ""
-        case (false, true):
-            return cleanedCue
-        case (true, false):
-            return hints
-        case (false, false):
-            return "\(cleanedCue)\n\(hints)"
-        }
+    public func bilingualContextPrompt() -> String {
+        bilingualPromptHints.joined(separator: ", ")
     }
 
     public static func replacementRegexPattern(for phrase: String) -> String? {

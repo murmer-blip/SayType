@@ -155,14 +155,6 @@ public final class Qwen3ASRMelSpectrogram: @unchecked Sendable {
         return logSpec.expandedDimensions(axis: 0) // [1, 128, numFrames]
     }
 
-    /// Evaluates and returns the `[128, numFrames]` log-mel spectrogram as row-major `Float` values.
-    /// Useful for tensor-level parity tests without requiring callers to import MLX.
-    public func extractFeaturesValues(from samples: [Float]) -> (bins: Int, frames: Int, values: [Float]) {
-        let features = extractFeatures(from: samples)[0] // [128, numFrames]
-        eval(features)
-        return (features.dim(0), features.dim(1), features.asArray(Float.self))
-    }
-
     private func reflectPad(_ samples: [Float], pad: Int) -> [Float] {
         let n = samples.count
         var out = [Float](repeating: 0, count: n + 2 * pad)

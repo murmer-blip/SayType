@@ -4,7 +4,6 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CONFIGURATION="${CONFIGURATION:-release}"
 APP="${SAYTYPE_APP_PATH:-$ROOT/build/SayType.app}"
-DISABLE_MLX="${SAYTYPE_DISABLE_MLX:-0}"
 UNIVERSAL=0
 
 while [[ $# -gt 0 ]]; do
@@ -42,6 +41,16 @@ USAGE
       ;;
   esac
 done
+
+if [[ -z "${SAYTYPE_DISABLE_MLX+x}" ]]; then
+  if [[ "$UNIVERSAL" -eq 0 && "$(uname -m)" != "arm64" ]]; then
+    DISABLE_MLX=1
+  else
+    DISABLE_MLX=0
+  fi
+else
+  DISABLE_MLX="$SAYTYPE_DISABLE_MLX"
+fi
 
 CONTENTS="$APP/Contents"
 MACOS="$CONTENTS/MacOS"
@@ -99,21 +108,22 @@ rm -rf "$CONTENTS/_CodeSignature"
 # Remove obsolete and previous resource bundles when upgrading an existing install.
 rm -rf "$CONTENTS/Resources/SayType_SayTypeCore.bundle"
 rm -rf "$CONTENTS/Resources/mlx-swift_Cmlx.bundle"
+rm -f "$CONTENTS/Resources/default.metallib"
 
 if [[ "$DISABLE_MLX" == "1" ]]; then
   if [[ "$UNIVERSAL" -eq 1 ]]; then
-    SAYTYPE_DISABLE_MLX=1 swift build -c "$CONFIGURATION" --arch arm64 --arch x86_64
-    BIN_DIR="$(SAYTYPE_DISABLE_MLX=1 swift build -c "$CONFIGURATION" --arch arm64 --arch x86_64 --show-bin-path)"
+    SAYTYPE_DISABLE_MLX=1 swift build -c "$CONFIGURATION" --product SayType --arch arm64 --arch x86_64
+    BIN_DIR="$(SAYTYPE_DISABLE_MLX=1 swift build -c "$CONFIGURATION" --product SayType --arch arm64 --arch x86_64 --show-bin-path)"
   else
-    SAYTYPE_DISABLE_MLX=1 swift build -c "$CONFIGURATION"
-    BIN_DIR="$(SAYTYPE_DISABLE_MLX=1 swift build -c "$CONFIGURATION" --show-bin-path)"
+    SAYTYPE_DISABLE_MLX=1 swift build -c "$CONFIGURATION" --product SayType
+    BIN_DIR="$(SAYTYPE_DISABLE_MLX=1 swift build -c "$CONFIGURATION" --product SayType --show-bin-path)"
   fi
   cp "$BIN_DIR/SayType" "$MACOS/SayType"
 else
   ensure_xcode_developer_dir
   if [[ "$UNIVERSAL" -eq 1 ]]; then
-    swift build -c "$CONFIGURATION" --arch arm64
-    ARM64_BIN_DIR="$(swift build -c "$CONFIGURATION" --arch arm64 --show-bin-path)"
+    swift build -c "$CONFIGURATION" --product SayType --arch arm64
+    ARM64_BIN_DIR="$(swift build -c "$CONFIGURATION" --product SayType --arch arm64 --show-bin-path)"
 
     rm -rf "$X86_SCRATCH"
     if [[ -d "$ROOT/.build/checkouts" && -f "$ROOT/.build/workspace-state.json" ]]; then
@@ -125,41 +135,20 @@ else
       cp "$ROOT/.build/workspace-state.json" "$X86_SCRATCH/workspace-state.json"
     fi
 
-    SAYTYPE_DISABLE_MLX=1 swift build -c "$CONFIGURATION" --arch x86_64 --scratch-path "$X86_SCRATCH"
-    X86_BIN_DIR="$(SAYTYPE_DISABLE_MLX=1 swift build -c "$CONFIGURATION" --arch x86_64 --scratch-path "$X86_SCRATCH" --show-bin-path)"
+    SAYTYPE_DISABLE_MLX=1 swift build -c "$CONFIGURATION" --product SayType --arch x86_64 --scratch-path "$X86_SCRATCH"
+    X86_BIN_DIR="$(SAYTYPE_DISABLE_MLX=1 swift build -c "$CONFIGURATION" --product SayType --arch x86_64 --scratch-path "$X86_SCRATCH" --show-bin-path)"
 
     lipo -create "$ARM64_BIN_DIR/SayType" "$X86_BIN_DIR/SayType" -output "$MACOS/SayType"
     rm -rf "$X86_SCRATCH"
   else
-    swift build -c "$CONFIGURATION"
-    BIN_DIR="$(swift build -c "$CONFIGURATION" --show-bin-path)"
+    swift build -c "$CONFIGURATION" --product SayType
+    BIN_DIR="$(swift build -c "$CONFIGURATION" --product SayType --show-bin-path)"
     cp "$BIN_DIR/SayType" "$MACOS/SayType"
   fi
 
   METALLIB_PATH="$("$ROOT/scripts/build-mlx-metallib.sh")"
-  MLX_BUNDLE_DIR="$CONTENTS/Resources/mlx-swift_Cmlx.bundle"
-  mkdir -p "$MLX_BUNDLE_DIR/Contents/Resources"
-  cp "$METALLIB_PATH" "$MLX_BUNDLE_DIR/Contents/Resources/default.metallib"
-  cat > "$MLX_BUNDLE_DIR/Contents/Info.plist" <<'MLXPLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleDevelopmentRegion</key>
-  <string>en</string>
-  <key>CFBundleIdentifier</key>
-  <string>com.matthewowusu.saytype.mlx-cmlx</string>
-  <key>CFBundleInfoDictionaryVersion</key>
-  <string>6.0</string>
-  <key>CFBundleName</key>
-  <string>mlx-swift_Cmlx</string>
-  <key>CFBundlePackageType</key>
-  <string>BNDL</string>
-  <key>CFBundleVersion</key>
-  <string>1</string>
-</dict>
-</plist>
-MLXPLIST
+  mkdir -p "$CONTENTS/Resources"
+  cp "$METALLIB_PATH" "$CONTENTS/Resources/default.metallib"
 fi
 
 chmod +x "$MACOS/SayType"

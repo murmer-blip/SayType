@@ -7,8 +7,8 @@ public enum Qwen3ASRModelError: Error, LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .missingModelFile(let url):
-            return "Required Qwen3-ASR model file not found: \(url.path)"
+        case .missingModelFile:
+            return "Bilingual model files are missing. Download it again from the menu."
         }
     }
 }

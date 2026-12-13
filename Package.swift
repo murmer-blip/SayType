@@ -2,7 +2,16 @@
 
 import PackageDescription
 
-let enableMLX = Context.environment["SAYTYPE_DISABLE_MLX"] != "1"
+let enableMLX: Bool
+if let override = Context.environment["SAYTYPE_DISABLE_MLX"] {
+    enableMLX = override != "1"
+} else {
+    #if arch(arm64)
+    enableMLX = true
+    #else
+    enableMLX = false
+    #endif
+}
 
 var appDependencies: [Target.Dependency] = ["SayTypeCore"]
 var appSwiftSettings: [SwiftSetting] = []
@@ -11,7 +20,7 @@ var extraTargets: [Target] = []
 if enableMLX {
     appDependencies.append("SayTypeQwenASR")
     appSwiftSettings.append(.define("SAYTYPE_MLX"))
-    extraTargets.append(contentsOf: [
+    extraTargets.append(
         .target(
             name: "SayTypeQwenASR",
             dependencies: [
@@ -20,15 +29,8 @@ if enableMLX {
                 .product(name: "MLXFast", package: "mlx-swift"),
                 .product(name: "MLXFFT", package: "mlx-swift"),
             ]
-        ),
-        .executableTarget(
-            name: "SayTypeQwenBench",
-            dependencies: [
-                "SayTypeQwenASR",
-                "SayTypeCore",
-            ]
-        ),
-    ])
+        )
+    )
 }
 
 let package = Package(

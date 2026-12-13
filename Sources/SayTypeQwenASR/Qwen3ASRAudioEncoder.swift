@@ -11,7 +11,7 @@ private func floorDiv(_ a: Int, _ b: Int) -> Int {
 }
 
 /// Exact post-Conv2d audio encoder output token count matching Qwen3-ASR's 3x stride-2 chunked conv frontend.
-public func getAudioEncoderOutputLengths(_ inputLength: Int) -> Int {
+func getAudioEncoderOutputLengths(_ inputLength: Int) -> Int {
     guard inputLength > 0 else { return 0 }
     let leave = inputLength % 100
     let feat = floorDiv(leave - 1, 2) + 1
@@ -105,8 +105,8 @@ final class AudioEncoderLayer: Module {
     init(config: Qwen3ASRAudioConfig) {
         self._selfAttn.wrappedValue = AudioAttention(config: config)
         self._selfAttnLayerNorm.wrappedValue = LayerNorm(dimensions: config.dModel)
-        self._fc1.wrappedValue = Linear(config.dModel, config.encoderFFNDim)
-        self._fc2.wrappedValue = Linear(config.encoderFFNDim, config.dModel)
+        self._fc1.wrappedValue = Linear(config.dModel, config.encoderFfnDim)
+        self._fc2.wrappedValue = Linear(config.encoderFfnDim, config.dModel)
         self._finalLayerNorm.wrappedValue = LayerNorm(dimensions: config.dModel)
     }
 
@@ -228,7 +228,7 @@ final class Qwen3ASRAudioEncoder: Module {
         var convOutputs: [MLXArray] = []
         var chunkOffset = 0
         while chunkOffset < numChunks {
-            let batchEnd = min(chunkOffset + config.convChunkSize, numChunks)
+            let batchEnd = min(chunkOffset + config.convChunksize, numChunks)
             var x = paddedFeature[chunkOffset..<batchEnd, 0..., 0...].expandedDimensions(axis: -1)
             x = gelu(conv2d1(x))
             x = gelu(conv2d2(x))

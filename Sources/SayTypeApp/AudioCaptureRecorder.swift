@@ -1,9 +1,11 @@
+#if SAYTYPE_MLX
 @preconcurrency import AVFoundation
 import Foundation
 
 enum AudioCaptureError: LocalizedError {
     case invalidInputFormat
     case converterUnavailable
+    case audioRouteLost
 
     var errorDescription: String? {
         switch self {
@@ -11,6 +13,8 @@ enum AudioCaptureError: LocalizedError {
             "Could not read a valid microphone audio format."
         case .converterUnavailable:
             "Could not prepare the 16 kHz microphone audio converter."
+        case .audioRouteLost:
+            "Microphone disconnected or changed. Please try dictating again."
         }
     }
 }
@@ -26,6 +30,7 @@ final class AudioCaptureRecorder {
     private var accumulator: SampleAccumulator?
     private var activeInputFormat: AVAudioFormat?
     private var configChangeObserver: NSObjectProtocol?
+    private var onFailure: ((Error) -> Void)?
     private var isReconfiguring = false
 
     init() {
@@ -44,19 +49,26 @@ final class AudioCaptureRecorder {
         teardownEngine()
     }
 
-    func start() throws {
+    func start(onFailure: @escaping (Error) -> Void) throws {
         cancel()
+        self.onFailure = onFailure
 
         let accumulator = SampleAccumulator(
             initialCapacity: Self.initialSampleCapacity,
             maximumSampleCount: Self.maximumSampleCount
         )
-        try configureAndStartEngine(accumulator: accumulator)
-        self.accumulator = accumulator
+        do {
+            try configureAndStartEngine(accumulator: accumulator)
+            self.accumulator = accumulator
+        } catch {
+            self.onFailure = nil
+            throw error
+        }
     }
 
     func stop() -> [Float] {
         teardownEngine()
+        onFailure = nil
         let samples = accumulator?.takeAllSamples() ?? []
         accumulator = nil
         return samples
@@ -64,6 +76,7 @@ final class AudioCaptureRecorder {
 
     func cancel() {
         teardownEngine()
+        onFailure = nil
         accumulator?.discard()
         accumulator = nil
     }
@@ -94,7 +107,14 @@ final class AudioCaptureRecorder {
             throw AudioCaptureError.invalidInputFormat
         }
 
-        let converter = try Mono16kConverter(inputFormat: inputFormat, outputFormat: targetFormat)
+        guard let converter = PCMBufferConverter(
+            inputFormat: inputFormat,
+            outputFormat: targetFormat,
+            copyWhenEquivalent: false
+        ) else {
+            throw AudioCaptureError.converterUnavailable
+        }
+
         installCaptureTap(
             on: engine.inputNode,
             format: inputFormat,
@@ -148,6 +168,9 @@ final class AudioCaptureRecorder {
             AppLog.write("audio capture reconfigured sampleRate=\(Int(refreshedFormat.sampleRate)) channels=\(refreshedFormat.channelCount)")
         } catch {
             AppLog.write("audio capture reconfiguration failed: \(error.localizedDescription)")
+            let handler = onFailure
+            cancel()
+            handler?(AudioCaptureError.audioRouteLost)
         }
     }
 }
@@ -155,11 +178,16 @@ final class AudioCaptureRecorder {
 private func installCaptureTap(
     on input: AVAudioInputNode,
     format: AVAudioFormat,
-    converter: Mono16kConverter,
+    converter: PCMBufferConverter,
     accumulator: SampleAccumulator
 ) {
     input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-        converter.appendConverted(buffer, to: accumulator)
+        guard let converted = converter.convert(buffer),
+              let channelData = converted.floatChannelData else {
+            return
+        }
+        let samples = UnsafeBufferPointer(start: channelData[0], count: Int(converted.frameLength))
+        accumulator.append(samples)
     }
 }
 
@@ -216,88 +244,4 @@ private final class SampleAccumulator: @unchecked Sendable {
         lock.unlock()
     }
 }
-
-private final class Mono16kConverter: @unchecked Sendable {
-    private let inputFormat: AVAudioFormat
-    private let outputFormat: AVAudioFormat
-    private let converter: AVAudioConverter?
-
-    init(inputFormat: AVAudioFormat, outputFormat: AVAudioFormat) throws {
-        self.inputFormat = inputFormat
-        self.outputFormat = outputFormat
-        if inputFormat.isEquivalentPCMFormat(to: outputFormat) {
-            self.converter = nil
-        } else {
-            guard let converter = AVAudioConverter(from: inputFormat, to: outputFormat) else {
-                throw AudioCaptureError.converterUnavailable
-            }
-            self.converter = converter
-        }
-    }
-
-    func appendConverted(_ input: AVAudioPCMBuffer, to accumulator: SampleAccumulator) {
-        guard input.frameLength > 0 else { return }
-
-        guard let converter else {
-            guard let channelData = input.floatChannelData else { return }
-            let samples = UnsafeBufferPointer(start: channelData[0], count: Int(input.frameLength))
-            accumulator.append(samples)
-            return
-        }
-
-        let ratio = outputFormat.sampleRate / max(inputFormat.sampleRate, 1)
-        let capacity = AVAudioFrameCount(ceil(Double(input.frameLength) * ratio)) + 256
-        guard let output = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity) else {
-            return
-        }
-
-        let inputProvider = CaptureOneShotInputProvider(input)
-        var error: NSError?
-        let status = converter.convert(to: output, error: &error) { _, outStatus in
-            inputProvider.next(outStatus)
-        }
-
-        switch status {
-        case .haveData, .inputRanDry, .endOfStream:
-            guard output.frameLength > 0, let channelData = output.floatChannelData else { return }
-            let samples = UnsafeBufferPointer(start: channelData[0], count: Int(output.frameLength))
-            accumulator.append(samples)
-        case .error:
-            return
-        @unknown default:
-            return
-        }
-    }
-}
-
-private final class CaptureOneShotInputProvider: @unchecked Sendable {
-    private let lock = NSLock()
-    private var buffer: AVAudioPCMBuffer?
-
-    init(_ buffer: AVAudioPCMBuffer) {
-        self.buffer = buffer
-    }
-
-    func next(_ outStatus: UnsafeMutablePointer<AVAudioConverterInputStatus>) -> AVAudioBuffer? {
-        lock.lock()
-        defer { lock.unlock() }
-
-        guard let buffer else {
-            outStatus.pointee = .noDataNow
-            return nil
-        }
-
-        self.buffer = nil
-        outStatus.pointee = .haveData
-        return buffer
-    }
-}
-
-private extension AVAudioFormat {
-    func isEquivalentPCMFormat(to other: AVAudioFormat) -> Bool {
-        sampleRate == other.sampleRate
-            && channelCount == other.channelCount
-            && commonFormat == other.commonFormat
-            && isInterleaved == other.isInterleaved
-    }
-}
+#endif

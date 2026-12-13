@@ -1,24 +1,17 @@
 import CoreGraphics
 import Foundation
 import SayTypeCore
+#if SAYTYPE_MLX
+import SayTypeQwenASR
+#endif
 
 @MainActor
 final class DictationCoordinator {
-    static var isBilingualSupported: Bool {
-        #if SAYTYPE_MLX
-        true
-        #else
-        false
-        #endif
-    }
-
     var onWillStartRecording: (() -> Void)?
     var onModeChanged: ((DictationMode) -> Void)?
 
     private let nativeService: NativeDictationService
-    #if SAYTYPE_MLX
-    private let bilingualService: BilingualDictationService
-    #endif
+    private let bilingualService: (any DictationEngine)?
     private let pasteService = PasteService()
     private let isBilingualModelInstalled: () -> Bool
     private let defaults: UserDefaults
@@ -40,11 +33,10 @@ final class DictationCoordinator {
         activeEngine.requiresSpeechAuthorization
     }
 
-    #if SAYTYPE_MLX
     init(
         nativeService: NativeDictationService = NativeDictationService(),
-        bilingualService: BilingualDictationService = BilingualDictationService(),
-        isBilingualModelInstalled: @escaping () -> Bool = { Qwen3ModelManifest.isModelInstalled() },
+        bilingualService: (any DictationEngine)? = nil,
+        isBilingualModelInstalled: @escaping () -> Bool = { false },
         defaults: UserDefaults = .standard,
         stateChanged: @escaping (SayTypeState) -> Void
     ) {
@@ -55,40 +47,18 @@ final class DictationCoordinator {
         self.stateChanged = stateChanged
 
         let savedMode = DictationModePreferences.current(in: defaults)
-        if savedMode == .bilingual && isBilingualModelInstalled() {
+        if savedMode == .bilingual && bilingualService != nil && isBilingualModelInstalled() {
             self.currentMode = .bilingual
         } else {
             self.currentMode = .appleFollowKeyboard
             if savedMode != .appleFollowKeyboard {
                 DictationModePreferences.set(.appleFollowKeyboard, in: defaults)
-                AppLog.write("dictation mode fallback to appleFollowKeyboard (bilingual model unavailable)")
+                AppLog.write("dictation mode fallback to appleFollowKeyboard (bilingual unavailable)")
             }
         }
 
         publish(.idle)
     }
-    #else
-    init(
-        nativeService: NativeDictationService = NativeDictationService(),
-        isBilingualModelInstalled: @escaping () -> Bool = { false },
-        defaults: UserDefaults = .standard,
-        stateChanged: @escaping (SayTypeState) -> Void
-    ) {
-        self.nativeService = nativeService
-        self.isBilingualModelInstalled = isBilingualModelInstalled
-        self.defaults = defaults
-        self.stateChanged = stateChanged
-
-        let savedMode = DictationModePreferences.current(in: defaults)
-        self.currentMode = .appleFollowKeyboard
-        if savedMode != .appleFollowKeyboard {
-            DictationModePreferences.set(.appleFollowKeyboard, in: defaults)
-            AppLog.write("dictation mode fallback to appleFollowKeyboard (MLX unsupported)")
-        }
-
-        publish(.idle)
-    }
-    #endif
 
     @discardableResult
     func setMode(_ targetMode: DictationMode) -> Bool {
@@ -111,6 +81,16 @@ final class DictationCoordinator {
         return true
     }
 
+    func fallbackToAppleIfBilingualModelMissing() {
+        guard currentMode == .bilingual, !isBilingualModelInstalled() else { return }
+        AppLog.write("bilingual model missing on disk; falling back to appleFollowKeyboard")
+        if state.isBusy {
+            pendingModeAfterIdle = .appleFollowKeyboard
+        } else {
+            applyModeChange(to: .appleFollowKeyboard)
+        }
+    }
+
     func toggleFromHotKey() {
         AppLog.write("hotkey delivered")
         performToggle(fromHotKey: true)
@@ -125,16 +105,10 @@ final class DictationCoordinator {
     }
 
     private var activeEngine: any DictationEngine {
-        #if SAYTYPE_MLX
-        switch currentMode {
-        case .appleFollowKeyboard:
-            nativeService
-        case .bilingual:
-            bilingualService
+        if currentMode == .bilingual, let bilingualService {
+            return bilingualService
         }
-        #else
-        nativeService
-        #endif
+        return nativeService
     }
 
     private func canActivate(_ mode: DictationMode) -> Bool {
@@ -142,7 +116,7 @@ final class DictationCoordinator {
         case .appleFollowKeyboard:
             true
         case .bilingual:
-            Self.isBilingualSupported && isBilingualModelInstalled()
+            bilingualService != nil && isBilingualModelInstalled()
         }
     }
 
@@ -184,6 +158,15 @@ final class DictationCoordinator {
 
     private func startRecording() async {
         resetTask?.cancel()
+
+        if currentMode == .bilingual && !isBilingualModelInstalled() {
+            capsLockEnabledAtRecordingStart = false
+            AppLog.write("start recording aborted: bilingual model missing on disk")
+            applyModeChange(to: .appleFollowKeyboard)
+            publish(.failed(message: "Bilingual model files are missing. Download it again from the menu."))
+            return
+        }
+
         let engine = activeEngine
         sessionEngine = engine
         do {
@@ -195,15 +178,32 @@ final class DictationCoordinator {
             }
             try await PermissionPrompter.requestMicrophoneAccess()
             AppLog.write("microphone permission ok")
-            try await engine.start { [weak self] text in
-                self?.publish(.recording(partialText: text))
-            }
+            try await engine.start(
+                partial: { [weak self] text in
+                    self?.publish(.recording(partialText: text))
+                },
+                onError: { [weak self] error in
+                    self?.handleRuntimeRecordingFailure(error)
+                }
+            )
             AppLog.write("recording started mode=\(currentMode.rawValue)")
             publish(.recording(partialText: ""))
         } catch {
             sessionEngine = nil
             capsLockEnabledAtRecordingStart = false
-            AppLog.write("start recording failed: \(friendly(error))")
+            logError("start recording failed", error: error)
+            await engine.cancel()
+            publish(.failed(message: friendly(error)))
+        }
+    }
+
+    private func handleRuntimeRecordingFailure(_ error: Error) {
+        guard case .recording = state else { return }
+        let engine = sessionEngine ?? activeEngine
+        sessionEngine = nil
+        capsLockEnabledAtRecordingStart = false
+        logError("recording interrupted", error: error)
+        Task {
             await engine.cancel()
             publish(.failed(message: friendly(error)))
         }
@@ -215,9 +215,14 @@ final class DictationCoordinator {
         do {
             AppLog.write("stop recording requested mode=\(currentMode.rawValue)")
             publish(.transcribing(partialText: partial))
-            let transcript = try await engine.stop { [weak self] status in
-                guard let self, case .transcribing = self.state else { return }
-                self.publish(.transcribing(partialText: status))
+            let transcript = try await engine.stop { [weak self] isLoadingModel in
+                guard let self else { return }
+                switch self.state {
+                case .transcribing, .loadingModel:
+                    self.publish(isLoadingModel ? .loadingModel : .transcribing(partialText: partial))
+                default:
+                    break
+                }
             }
             sessionEngine = nil
             let text = TranscriptCapitalization.applyingCapsLock(
@@ -239,7 +244,7 @@ final class DictationCoordinator {
         } catch {
             sessionEngine = nil
             capsLockEnabledAtRecordingStart = false
-            AppLog.write("stop recording failed: \(friendly(error))")
+            logError("stop recording failed", error: error)
             await engine.cancel()
             publish(.failed(message: friendly(error)))
         }
@@ -263,6 +268,16 @@ final class DictationCoordinator {
                 self.publish(.idle)
             }
         }
+    }
+
+    private func logError(_ context: String, error: Error) {
+        #if SAYTYPE_MLX
+        if case let Qwen3ASRModelError.missingModelFile(url) = error {
+            AppLog.write("\(context): missing model file path=\(url.path)")
+            return
+        }
+        #endif
+        AppLog.write("\(context): \(friendly(error))")
     }
 
     private func friendly(_ error: Error) -> String {

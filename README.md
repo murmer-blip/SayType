@@ -17,8 +17,8 @@ The release is signed with an Apple Development certificate and is not notarized
 - Caps Lock is captured when recording starts; when it is on, the final transcript is pasted in uppercase.
 - Dictation temporarily uses the clipboard, then restores its previous contents after a short delay. Any newer copy you make is preserved. Apps that take longer than half a second to read a paste may need you to dictate again.
 - Two dictation modes in the menu bar:
-  - **Follow Keyboard (Apple)** (default): uses macOS 26 `SpeechAnalyzer` + `DictationTranscriber`, follows the current macOS keyboard/input source (`Control+Space` for Simplified Chinese, English fallback), and prewarms speech models in the background at launch so your first recording starts right away.
-  - **Bilingual (English + 中文)** (optional, Apple Silicon only): transcribes mixed English and Mandarin in one pass without switching keyboards. Choosing it in the menu bar offers a one-time ~680 MB on-device model download from Hugging Face (may not work from mainland China), and prewarms in the background when active. Switch back to Apple mode anytime to remove the downloaded model from the menu.
+  - **Follow Keyboard (Apple)** (default): uses Apple's built-in on-device speech recognition, follows the current macOS keyboard/input source (`Control+Space` for Simplified Chinese, English fallback), and prepares speech models in the background at launch so your first recording starts right away.
+  - **Bilingual (English + 中文)** (optional, Apple Silicon only): transcribes mixed English and Mandarin in one pass without switching keyboards. Choosing it in the menu bar offers a one-time ~680 MB on-device model download from Hugging Face (may not work from mainland China), and prepares it in the background when active. You can remove the downloaded model anytime from the menu.
 - The menu-bar icon changes color and symbol for ready, hotkey, preparing, recording, finishing, pasting, finished, and error states.
 
 ## First launch
@@ -44,8 +44,7 @@ English examples verified with Apple's on-device recognizer:
 - “face with tears of joy emoji” → 😂
 - “thumbs up emoji” → 👍
 
-Use these native names without the old “insert” prefix. The custom fuzzy emoji
-parser and catalog have been removed. Wording matters: “Taiwan flag emoji” was
+Use these native names without the old “insert” prefix. Wording matters: “Taiwan flag emoji” was
 left as words in testing, while the two alternatives above produced the flag.
 Recognition and command coverage depend on Apple's language and OS support;
 the complete system Dictation command list is not guaranteed by the speech API.
@@ -89,7 +88,7 @@ SayType loads domain terminology from:
 ~/Library/Application Support/SayType/dictionary.json
 ```
 
-If the file does not exist, SayType creates an empty local dictionary. `hints` are passed to Apple's speech recognizer as short contextual phrases, and optional `replace` entries are exact phrase rewrites applied before the transcript is pasted. Edits are picked up at the start of the next dictation session.
+If the file does not exist, SayType creates an empty local dictionary. `hints` are passed to the active speech recognizer (both Apple and Bilingual modes) as short contextual phrases, and optional `replace` entries are exact phrase rewrites applied before the transcript is pasted. Edits are picked up at the start of the next dictation session.
 
 The walkthrough lets you add one word or phrase per line with **Save hints**, or open the file in TextEdit with **Open hint file**. Added terms are recognition hints only; existing entries and replacements are preserved. Up to 100 unique hint phrases are supported. The save action reports a full list or malformed file instead of overwriting it. Personal hints stay on the current Mac and are not shared with other users or bundled into the app.
 

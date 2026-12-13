@@ -103,12 +103,6 @@ public enum CompactEmojiCatalog {
 
     public static var emojiCount: Int { tables.distinctCount }
 
-    public static func lookup(_ phrase: String) -> String? {
-        if let emoji = tables.english[normalizeEnglishKey(phrase)] { return emoji }
-        let trimmed = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
-        return tables.chinese.first(where: { $0.alias == trimmed })?.emoji
-    }
-
     public static func replaceEmojiCommands(in text: String) -> String {
         guard !text.isEmpty else { return text }
         let matches = triggerRegex.matches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text))
@@ -132,28 +126,6 @@ public enum CompactEmojiCatalog {
         }
         output.append(contentsOf: text[cursor...])
         return output
-    }
-
-    static func matchLiteralEmojiCommand(in text: String, startingAt start: String.Index) -> String.Index? {
-        let slice = text[start...]
-        for entry in tables.chinese where slice.hasPrefix(entry.alias) {
-            let after = text[text.index(start, offsetBy: entry.alias.count)...].drop { $0 == " " || $0 == "\t" }.startIndex
-            if let trig = triggerRegex.firstMatch(in: text, options: [.anchored], range: NSRange(after..<text.endIndex, in: text)),
-               let trigRange = Range(trig.range, in: text) {
-                return trigRange.upperBound
-            }
-        }
-        let clauseEnd = slice.firstIndex(where: isBoundary) ?? text.endIndex
-        let tokens = wordRanges(in: text, range: start..<clauseEnd)
-        guard !tokens.isEmpty else { return nil }
-        for count in stride(from: min(maximumWordWindow, tokens.count), through: 1, by: -1) {
-            let afterWords = text[tokens[count - 1].upperBound...].drop { $0 == " " || $0 == "\t" }.startIndex
-            guard let trig = triggerRegex.firstMatch(in: text, options: [.anchored], range: NSRange(afterWords..<text.endIndex, in: text)),
-                  let trigRange = Range(trig.range, in: text) else { continue }
-            let key = normalizeEnglishKey(tokens[0..<count].map { String(text[$0]) }.joined(separator: " "))
-            if tables.english[key] != nil { return trigRange.upperBound }
-        }
-        return nil
     }
 
     static func isEmojiCharacter(_ character: Character) -> Bool {

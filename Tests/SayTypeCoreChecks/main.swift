@@ -137,6 +137,8 @@ struct SayTypeCoreChecks {
         expect(SayTypeState.hotkeyReceived.isBusy)
         expect(SayTypeState.recording(partialText: "").statusText == "Recording")
         expect(SayTypeState.recording(partialText: "hello").statusText == "Recording: hello")
+        expect(SayTypeState.loadingModel.statusText == "Loading model…")
+        expect(SayTypeState.loadingModel.isBusy)
         expect(!SayTypeState.finished(text: "done").isBusy)
     }
 
@@ -155,6 +157,7 @@ struct SayTypeCoreChecks {
     private static func checkBusyToggleStatesIgnoreRepeatedToggle() {
         expect(SayTypeState.hotkeyReceived.toggleAction(fromHotKey: true) == .ignore)
         expect(SayTypeState.preparing.toggleAction(fromHotKey: true) == .ignore)
+        expect(SayTypeState.loadingModel.toggleAction(fromHotKey: true) == .ignore)
         expect(SayTypeState.transcribing(partialText: "").toggleAction(fromHotKey: true) == .ignore)
         expect(SayTypeState.pasting(text: "hello").toggleAction(fromHotKey: true) == .ignore)
     }
@@ -273,15 +276,12 @@ struct SayTypeCoreChecks {
         let empty = DomainVocabulary()
         expect(empty.bilingualPromptHints.isEmpty)
         expect(empty.bilingualContextPrompt() == "")
-        expect(empty.bilingualContextPrompt(verbatimCue: "   \n\t ") == "")
-        expect(empty.bilingualContextPrompt(verbatimCue: "Transcribe verbatim.") == "Transcribe verbatim.")
 
         let small = DomainVocabulary(terms: [
             .init(text: "SayType", hints: ["say tight"]),
             .init(text: "Qwen3", hints: ["chwen three"]),
         ])
         expect(small.bilingualContextPrompt() == "SayType, Qwen3")
-        expect(small.bilingualContextPrompt(verbatimCue: "  Transcribe   verbatim. ") == "Transcribe verbatim.\nSayType, Qwen3")
     }
 
     private static func checkDomainVocabularyCJKAdjacentRewriteAndRegexCompilation() {
@@ -342,38 +342,32 @@ struct SayTypeCoreChecks {
             expect(spec.sha256.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) })
         }
 
-        expect(Qwen3ModelManifest.validatedBaseURL(from: "https://mirror.example.com/qwen3") != nil)
-        expect(Qwen3ModelManifest.validatedBaseURL(from: "http://127.0.0.1:8080/models") != nil)
-        expect(Qwen3ModelManifest.validatedBaseURL(from: "file:///tmp/model") == nil)
-        expect(Qwen3ModelManifest.validatedBaseURL(from: "not-a-url") == nil)
-        expect(Qwen3ModelManifest.validatedBaseURL(from: "   ") == nil)
-
-        expect(Qwen3ModelManifest.baseURL(in: defaults) == Qwen3ModelManifest.defaultBaseURL)
-        defaults.set("https://mirror.example.com/qwen3", forKey: Qwen3ModelManifest.modelBaseURLOverrideKey)
         expect(
-            Qwen3ModelManifest.downloadURL(for: Qwen3ModelManifest.files[0], in: defaults).absoluteString
-                == "https://mirror.example.com/qwen3/config.json"
+            Qwen3ModelManifest.fileURL(for: Qwen3ModelManifest.files[0]).absoluteString
+                == "\(Qwen3ModelManifest.defaultBaseURLString)/config.json"
         )
-        defaults.set("ftp://bad.example.com", forKey: Qwen3ModelManifest.modelBaseURLOverrideKey)
-        expect(Qwen3ModelManifest.baseURL(in: defaults) == Qwen3ModelManifest.defaultBaseURL)
 
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("saytype-manifest-\(UUID().uuidString)", isDirectory: true)
-        try! FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let modelDir = Qwen3ModelManifest.modelDirectory(in: tempDir)
+        let stagingDir = Qwen3ModelManifest.stagingDirectory(in: tempDir)
+        expect(modelDir.lastPathComponent == Qwen3ModelManifest.modelDirectoryName)
+        expect(stagingDir.lastPathComponent == Qwen3ModelManifest.stagingDirectoryName)
+        try! FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        expect(!Qwen3ModelManifest.isModelInstalled(at: tempDir))
+        expect(!Qwen3ModelManifest.isModelInstalled(at: modelDir))
         for spec in Qwen3ModelManifest.files {
-            let fileURL = tempDir.appendingPathComponent(spec.filename, isDirectory: false)
+            let fileURL = modelDir.appendingPathComponent(spec.filename, isDirectory: false)
             FileManager.default.createFile(atPath: fileURL.path, contents: nil)
             let handle = try! FileHandle(forWritingTo: fileURL)
             try! handle.truncate(atOffset: UInt64(spec.expectedBytes))
             try! handle.close()
         }
-        expect(Qwen3ModelManifest.isModelInstalled(at: tempDir))
+        expect(Qwen3ModelManifest.isModelInstalled(at: modelDir))
 
-        let configURL = tempDir.appendingPathComponent("config.json", isDirectory: false)
+        let configURL = modelDir.appendingPathComponent("config.json", isDirectory: false)
         try! Data([0x7B, 0x7D]).write(to: configURL)
-        expect(!Qwen3ModelManifest.isModelInstalled(at: tempDir))
+        expect(!Qwen3ModelManifest.isModelInstalled(at: modelDir))
     }
 
     private static func checkCompactEmojiCatalog() {
@@ -500,31 +494,15 @@ struct SayTypeCoreChecks {
             ) == "Sounds great! 👍\nI will send the updated slides before five."
         )
 
-        // Protected "literal ..." spans lock BOTH emoji and spoken command passes
-        expect(BilingualTranscriptPostProcessor.process("literal new line", vocabulary: emptyVocab) == "new line")
-        expect(BilingualTranscriptPostProcessor.process("literal question mark emoji", vocabulary: emptyVocab) == "question mark emoji")
-        expect(BilingualTranscriptPostProcessor.process("Literal thumbs up emoji.", vocabulary: emptyVocab) == "thumbs up emoji.")
-        expect(BilingualTranscriptPostProcessor.process("Say literal new line. New line. Done.", vocabulary: emptyVocab) == "Say new line.\nDone.")
-        expect(BilingualTranscriptPostProcessor.process("Literal face with tears of joy emoji. Fire emoji.", vocabulary: emptyVocab) == "face with tears of joy emoji. 🔥")
-        expect(BilingualTranscriptPostProcessor.process("literal 换行", vocabulary: emptyVocab) == "换行")
-        expect(BilingualTranscriptPostProcessor.process("literal 换行，question mark.", vocabulary: emptyVocab) == "换行？")
-        expect(BilingualTranscriptPostProcessor.process("literal 换行，问号。", vocabulary: emptyVocab) == "换行？")
-        expect(BilingualTranscriptPostProcessor.process("literal new line, question mark.", vocabulary: emptyVocab) == "new line?")
-        expect(BilingualTranscriptPostProcessor.process("literal 点赞表情", vocabulary: emptyVocab) == "点赞表情")
-
-        // Ordinary prose with "literal" is untouched
-        expect(BilingualTranscriptPostProcessor.process("That is a literal disaster.", vocabulary: emptyVocab) == "That is a literal disaster.")
-        expect(BilingualTranscriptPostProcessor.process("bilateral new line", vocabulary: emptyVocab) == "bilateral new line")
-
         // End-to-end with vocabulary rewrite applied last
         let vocabulary = DomainVocabulary(terms: [
             .init(text: "SayType", replacements: ["say type"]),
         ])
         expect(
             BilingualTranscriptPostProcessor.process(
-                "我用say type写代码，点赞表情。换行。Say literal new line.",
+                "我用say type写代码，点赞表情。换行。继续。",
                 vocabulary: vocabulary
-            ) == "我用SayType写代码，👍\nSay new line."
+            ) == "我用SayType写代码，👍\n继续。"
         )
         expect(BilingualTranscriptPostProcessor.process("", vocabulary: vocabulary) == "")
     }
