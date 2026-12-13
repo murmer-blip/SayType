@@ -2,6 +2,20 @@
 
 Tiny macOS menu-bar dictation app using Apple native on-device speech, with an optional on-device **Bilingual (English + 中文)** mode on Apple Silicon.
 
+## How SayType compares to Wispr Flow
+
+*Comparison as of December 2026.*
+
+| | SayType (v0.3.0) | Wispr Flow (Pro) |
+|---|---|---|
+| **Privacy & offline** | **100% on-device** — audio never leaves your Mac, works offline, no account | Cloud-processed — requires internet and sends audio/app context to servers |
+| **Price & limits** | **Free & unlimited** | Free tier capped at 2,000 words/week; Pro is \$15/month (\$144/year) |
+| **Stop-to-paste latency** | **~65–260 ms** local on Apple Silicon (M2 8 GB benchmark) | Cloud network + ASR + LLM round-trip |
+| **Mixed English + 中文** | **True mid-sentence switching** (both 1-word insertions and full clause switches) in Bilingual mode | Documents one language per dictation; handles familiar loanwords via cloud LLM, less reliable on mid-sentence switches |
+| **AI rewriting & tone** | Verbatim dictation (keeps your words as spoken) | Removes filler words ("um"/"uh"), auto-edits self-corrections, adapts tone per app |
+| **Screen context** | Local `dictionary.json` hints | Reads active app/screen context automatically |
+| **Platforms & languages** | macOS 26+ (Bilingual mode: Apple Silicon, EN+ZH) | macOS, Windows, iOS, Android; 100+ languages |
+
 ## Download or update
 
 Download **SayType-macOS-universal.zip** from the [latest release](https://github.com/murmer-blip/SayType/releases/latest). Requires macOS 26 or later; the download includes Apple silicon and Intel binaries.

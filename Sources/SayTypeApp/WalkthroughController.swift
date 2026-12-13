@@ -175,6 +175,10 @@ private struct WalkthroughView: View {
             instruction("3", "Press Option + Space again.", detail: "Stop and paste your words.")
             Text("Caps Lock on when you start → ALL CAPS. Off → normal text.")
                 .font(.system(size: 13)).foregroundStyle(.secondary)
+            #if SAYTYPE_MLX
+            Text("Mixing English & 中文? Choose Bilingual (English + 中文) in the menu bar.")
+                .font(.system(size: 13)).foregroundStyle(.secondary)
+            #endif
         }
         .font(.system(size: 14))
     }
