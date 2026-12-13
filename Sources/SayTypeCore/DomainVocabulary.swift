@@ -27,6 +27,9 @@ public struct DomainVocabulary: Codable, Equatable, Sendable {
     }
 
     public static let maximumRecognitionHints = 100
+    public static let maximumBilingualPromptHints = 30
+
+    static let nonCJKWordCharacterClass = #"[\p{L}\p{N}_&&[^\p{Han}\p{Hiragana}\p{Katakana}]]"#
 
     public static let builtIn = DomainVocabulary()
 
@@ -48,6 +51,63 @@ public struct DomainVocabulary: Codable, Equatable, Sendable {
         }
 
         return Array(hints.prefix(Self.maximumRecognitionHints))
+    }
+
+    public var bilingualPromptHints: [String] {
+        var hints: [String] = []
+        var seen: Set<String> = []
+
+        for term in terms {
+            appendUniqueHint(term.text, to: &hints, seen: &seen)
+            if hints.count >= Self.maximumBilingualPromptHints {
+                break
+            }
+        }
+
+        return hints
+    }
+
+    public func bilingualContextPrompt(verbatimCue: String? = nil) -> String {
+        let cleanedCue = verbatimCue.map(normalize) ?? ""
+        let hints = bilingualPromptHints.joined(separator: ", ")
+
+        switch (cleanedCue.isEmpty, hints.isEmpty) {
+        case (true, true):
+            return ""
+        case (false, true):
+            return cleanedCue
+        case (true, false):
+            return hints
+        case (false, false):
+            return "\(cleanedCue)\n\(hints)"
+        }
+    }
+
+    public static func replacementRegexPattern(for phrase: String) -> String? {
+        let normalizedPhrase = normalize(phrase)
+        let tokens = normalizedPhrase.split(separator: " ").map(String.init)
+        guard !tokens.isEmpty,
+              let firstScalar = normalizedPhrase.unicodeScalars.first,
+              let lastScalar = normalizedPhrase.unicodeScalars.last else {
+            return nil
+        }
+
+        let startsWithCJK = isCJKScriptScalar(firstScalar)
+        let endsWithCJK = isCJKScriptScalar(lastScalar)
+        if startsWithCJK && endsWithCJK
+            && normalizedPhrase.unicodeScalars.allSatisfy(isCJKScriptScalar)
+            && normalizedPhrase.unicodeScalars.count < 2
+        {
+            return nil
+        }
+
+        let body = tokens
+            .map(NSRegularExpression.escapedPattern(for:))
+            // Match horizontal spaces only; never consume a line break or tab.
+            .joined(separator: #"\p{Zs}+"#)
+        let leadingBoundary = startsWithCJK ? "" : "(?<!\(nonCJKWordCharacterClass))"
+        let trailingBoundary = endsWithCJK ? "" : "(?!\(nonCJKWordCharacterClass))"
+        return "(?i)" + leadingBoundary + body + trailingBoundary
     }
 
     public func rewrite(_ text: String) -> String {
@@ -80,15 +140,8 @@ public struct DomainVocabulary: Codable, Equatable, Sendable {
     }
 
     private func replace(phrase: String, with replacement: String, in text: String) -> String {
-        let tokens = normalize(phrase).split(separator: " ").map(String.init)
-        guard !tokens.isEmpty else { return text }
-
-        let body = tokens
-            .map(NSRegularExpression.escapedPattern(for:))
-            // Match horizontal spaces only; never consume a line break or tab.
-            .joined(separator: #"\p{Zs}+"#)
-        let pattern = #"(?i)(?<![\p{L}\p{N}_])"# + body + #"(?![\p{L}\p{N}_])"#
-        guard let expression = try? NSRegularExpression(pattern: pattern) else {
+        guard let pattern = Self.replacementRegexPattern(for: phrase),
+              let expression = try? NSRegularExpression(pattern: pattern) else {
             return text
         }
 
@@ -99,5 +152,24 @@ public struct DomainVocabulary: Codable, Equatable, Sendable {
             range: range,
             withTemplate: NSRegularExpression.escapedTemplate(for: replacement)
         )
+    }
+}
+
+func isCJKScriptScalar(_ scalar: Unicode.Scalar) -> Bool {
+    switch scalar.value {
+    case 0x2E80...0x2FDF,
+         0x3005, 0x3007, 0x3021...0x3029, 0x3038...0x303B,
+         0x3041...0x3096, 0x309D...0x309F,
+         0x30A1...0x30FA, 0x30FD...0x30FF,
+         0x31F0...0x31FF,
+         0x3400...0x4DBF,
+         0x4E00...0x9FFF,
+         0xF900...0xFAFF,
+         0xFF66...0xFF9D,
+         0x20000...0x2EBEF,
+         0x30000...0x323AF:
+        return true
+    default:
+        return false
     }
 }
