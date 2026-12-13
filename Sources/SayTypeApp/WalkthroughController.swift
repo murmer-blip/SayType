@@ -18,14 +18,13 @@ final class WalkthroughController {
     private var window: NSWindow?
     private let model = WalkthroughModel()
 
-    var isVisible: Bool { window?.isVisible == true }
-
     var onRequestPermissions: (() async -> String)? {
         get { model.requestPermissions }
         set { model.requestPermissions = newValue }
     }
 
     #if SAYTYPE_MLX
+    var isShowingBilingualSetup: Bool { window?.isVisible == true && model.page == 2 }
     var onSelectMode: ((DictationMode) -> Void)? {
         get { model.selectMode }
         set { model.selectMode = newValue }

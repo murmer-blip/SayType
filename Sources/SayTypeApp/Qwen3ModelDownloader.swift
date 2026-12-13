@@ -41,7 +41,12 @@ final class Qwen3ModelDownloader {
         if isModelInstalled { state = .idle; onCompleted(); return }
         guard hasSufficientDiskSpace() else {
             AppLog.write("qwen3 download blocked: insufficient disk space")
-            state = .failed(message: UserError.diskSpace.message)
+            let failure = DownloadState.failed(message: UserError.diskSpace.message)
+            if state == failure {
+                onStateChange?(failure)
+            } else {
+                state = failure
+            }
             return
         }
 

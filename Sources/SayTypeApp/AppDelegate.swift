@@ -103,8 +103,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItemController.onRemoveBilingualModel = { [weak self] in
             self?.removeBilingualModel()
         }
-        statusItemController.onBilingualModelMissing = { [weak coordinator] in
-            coordinator?.fallbackToAppleIfBilingualModelMissing()
+        statusItemController.onBilingualModelMissing = { [weak self] in
+            self?.coordinator?.fallbackToAppleIfBilingualModelMissing()
+            self?.syncWalkthroughBilingualState()
         }
 
         modelDownloader.onStateChange = { [weak self] downloadState in
@@ -112,7 +113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.statusItemController?.setDownloadState(downloadState)
             self.statusItemController?.setBilingualModelInstalled(self.modelDownloader.isModelInstalled)
             self.syncWalkthroughBilingualState()
-            if case let .failed(message) = downloadState, !self.walkthroughController.isVisible {
+            if case let .failed(message) = downloadState, !self.walkthroughController.isShowingBilingualSetup {
                 self.presentOrDeferError(
                     title: "Couldn’t download Bilingual speech model",
                     message: message

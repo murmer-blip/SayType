@@ -303,7 +303,7 @@ extension StatusItemController: NSMenuDelegate {
         #if SAYTYPE_MLX
         if let provider = isBilingualModelInstalledProvider {
             isBilingualModelInstalled = provider()
-            if !isBilingualModelInstalled && currentMode == .bilingual {
+            if !isBilingualModelInstalled {
                 onBilingualModelMissing?()
             }
         }
