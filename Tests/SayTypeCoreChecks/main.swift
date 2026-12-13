@@ -371,7 +371,7 @@ struct SayTypeCoreChecks {
     }
 
     private static func checkCompactEmojiCatalog() {
-        expect(CompactEmojiCatalog.emojiCount >= 150)
+        expect(CompactEmojiCatalog.emojiCount >= 260)
 
         // README examples
         expect(CompactEmojiCatalog.replaceEmojiCommands(in: "Taiwan emoji") == "🇹🇼")
@@ -381,6 +381,17 @@ struct SayTypeCoreChecks {
         expect(CompactEmojiCatalog.replaceEmojiCommands(in: "laughing emoji") == "😆")
         expect(CompactEmojiCatalog.replaceEmojiCommands(in: "face with tears of joy emoji") == "😂")
         expect(CompactEmojiCatalog.replaceEmojiCommands(in: "thumbs up emoji") == "👍")
+
+        // Expanded everyday categories (faces, gestures, animals, food, activities, flags)
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "hugging emoji") == "🤗")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "heart hands emoji") == "🫶")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "fox emoji") == "🦊")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "whale emoji") == "🐳")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "hotpot emoji") == "🍲")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "money bag emoji") == "💰")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "soccer emoji") == "⚽")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "red flag emoji") == "🚩")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "Argentina flag emoji") == "🇦🇷")
 
         // Longest-suffix window (1-5 words), case-insensitivity, hyphens, plural trigger
         expect(CompactEmojiCatalog.replaceEmojiCommands(in: "I sent a face with tears of joy emoji.") == "I sent a 😂.")

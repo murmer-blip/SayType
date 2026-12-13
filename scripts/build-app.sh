@@ -152,6 +152,8 @@ else
 fi
 
 chmod +x "$MACOS/SayType"
+mkdir -p "$CONTENTS/Resources"
+cp "$ROOT/THIRD-PARTY-LICENSES.txt" "$CONTENTS/Resources/THIRD-PARTY-LICENSES.txt"
 
 cat > "$CONTENTS/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
