@@ -33,6 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             isBilingualModelInstalled: { modelDownloader.isModelInstalled },
             stateChanged: { [weak self, weak statusItemController] state in
                 statusItemController?.render(state)
+                self?.syncWalkthroughBilingualState()
                 if !state.isBusy {
                     Task { @MainActor [weak self] in
                         self?.presentPendingAlertIfNeeded()
@@ -64,6 +65,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         statusItemController.onShowWalkthrough = { [weak self] in
+            #if SAYTYPE_MLX
+            self?.syncWalkthroughBilingualState()
+            #endif
             self?.walkthroughController.show()
         }
         walkthroughController.onRequestPermissions = { [weak self] in
@@ -71,6 +75,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         #if SAYTYPE_MLX
+        walkthroughController.onSelectMode = { [weak self, weak coordinator] mode in
+            guard self?.isRemovingBilingualModel == false else { return }
+            _ = coordinator?.setMode(mode)
+        }
+        walkthroughController.onStartBilingualDownload = { [weak self] in
+            self?.startBilingualDownload()
+        }
+        walkthroughController.onCancelBilingualDownload = { [weak self] in
+            self?.modelDownloader.cancelDownload()
+        }
         statusItemController.isBilingualModelInstalledProvider = { [weak self] in
             self?.modelDownloader.isModelInstalled ?? false
         }
@@ -98,6 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.statusItemController?.setDownloadState(downloadState)
             self.statusItemController?.setBilingualModelInstalled(self.modelDownloader.isModelInstalled)
+            self.syncWalkthroughBilingualState()
             if case let .failed(message) = downloadState {
                 self.presentOrDeferError(
                     title: "Couldn’t download Bilingual speech model",
@@ -109,6 +124,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         self.statusItemController = statusItemController
         self.coordinator = coordinator
+        #if SAYTYPE_MLX
+        syncWalkthroughBilingualState()
+        #endif
         registerHotKeyIfTrusted()
 
         startStartupPrewarm(for: coordinator.currentMode)
@@ -139,6 +157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #if SAYTYPE_MLX
         statusItemController?.setMode(newMode)
         statusItemController?.setBilingualModelInstalled(modelDownloader.isModelInstalled)
+        syncWalkthroughBilingualState()
         #endif
 
         switch newMode {
@@ -191,11 +210,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func syncWalkthroughBilingualState() {
+        walkthroughController.updateBilingualState(
+            mode: coordinator?.currentMode ?? .appleFollowKeyboard,
+            isInstalled: modelDownloader.isModelInstalled,
+            downloadState: modelDownloader.state,
+            isBusy: (coordinator?.isBusy ?? false) || isRemovingBilingualModel
+        )
+    }
+
     private func startBilingualDownload() {
         modelDownloader.startDownload { [weak self] in
             guard let self else { return }
             self.statusItemController?.setBilingualModelInstalled(self.modelDownloader.isModelInstalled)
             _ = self.coordinator?.setMode(.bilingual)
+            self.syncWalkthroughBilingualState()
         }
     }
 
@@ -207,6 +236,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         isRemovingBilingualModel = true
         statusItemController?.setRemovingBilingualModel(true)
+        syncWalkthroughBilingualState()
 
         if coordinator.currentMode == .bilingual {
             _ = coordinator.setMode(.appleFollowKeyboard)
@@ -217,6 +247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             defer {
                 self?.isRemovingBilingualModel = false
                 self?.statusItemController?.setRemovingBilingualModel(false)
+                self?.syncWalkthroughBilingualState()
             }
             await previousTask?.value
             guard let self,

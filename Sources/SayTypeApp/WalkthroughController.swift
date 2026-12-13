@@ -8,11 +8,46 @@ final class WalkthroughController {
     private var window: NSWindow?
     private var model: WalkthroughModel?
     var onRequestPermissions: (() async -> String)?
+    #if SAYTYPE_MLX
+    var onSelectMode: ((DictationMode) -> Void)?
+    var onStartBilingualDownload: (() -> Void)?
+    var onCancelBilingualDownload: (() -> Void)?
+    private var bilingualMode: DictationMode = .appleFollowKeyboard
+    private var isBilingualModelInstalled = false
+    private var bilingualDownloadState: Qwen3ModelDownloader.DownloadState = .idle
+    private var isBilingualActionBusy = false
+
+    func updateBilingualState(
+        mode: DictationMode,
+        isInstalled: Bool,
+        downloadState: Qwen3ModelDownloader.DownloadState,
+        isBusy: Bool
+    ) {
+        bilingualMode = mode
+        isBilingualModelInstalled = isInstalled
+        bilingualDownloadState = downloadState
+        isBilingualActionBusy = isBusy
+        model?.applyBilingualState(
+            mode: mode,
+            isInstalled: isInstalled,
+            downloadState: downloadState,
+            isBusy: isBusy
+        )
+    }
+    #endif
 
     func show() {
         if let window {
             if !window.isVisible { model?.page = 0 }
             model?.refreshLogin()
+            #if SAYTYPE_MLX
+            model?.applyBilingualState(
+                mode: bilingualMode,
+                isInstalled: isBilingualModelInstalled,
+                downloadState: bilingualDownloadState,
+                isBusy: isBilingualActionBusy
+            )
+            #endif
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             return
@@ -21,6 +56,17 @@ final class WalkthroughController {
         let model = WalkthroughModel()
         self.model = model
         model.requestPermissions = onRequestPermissions
+        #if SAYTYPE_MLX
+        model.selectMode = onSelectMode
+        model.startBilingualDownload = onStartBilingualDownload
+        model.cancelBilingualDownload = onCancelBilingualDownload
+        model.applyBilingualState(
+            mode: bilingualMode,
+            isInstalled: isBilingualModelInstalled,
+            downloadState: bilingualDownloadState,
+            isBusy: isBilingualActionBusy
+        )
+        #endif
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 640, height: 560),
             styleMask: [.titled, .closable], backing: .buffered, defer: false
@@ -48,6 +94,27 @@ private final class WalkthroughModel: ObservableObject {
     @Published var permissionMessage = ""
     @Published var requestingPermissions = false
     var requestPermissions: (() async -> String)?
+    #if SAYTYPE_MLX
+    @Published var bilingualMode: DictationMode = .appleFollowKeyboard
+    @Published var isBilingualModelInstalled = false
+    @Published var bilingualDownloadState: Qwen3ModelDownloader.DownloadState = .idle
+    @Published var isBilingualActionBusy = false
+    var selectMode: ((DictationMode) -> Void)?
+    var startBilingualDownload: (() -> Void)?
+    var cancelBilingualDownload: (() -> Void)?
+
+    func applyBilingualState(
+        mode: DictationMode,
+        isInstalled: Bool,
+        downloadState: Qwen3ModelDownloader.DownloadState,
+        isBusy: Bool
+    ) {
+        bilingualMode = mode
+        isBilingualModelInstalled = isInstalled
+        bilingualDownloadState = downloadState
+        isBilingualActionBusy = isBusy
+    }
+    #endif
 
     func refreshLogin() {
         loginEnabled = LoginItemController.isEnabled
@@ -176,7 +243,7 @@ private struct WalkthroughView: View {
             Text("Caps Lock on when you start → ALL CAPS. Off → normal text.")
                 .font(.system(size: 13)).foregroundStyle(.secondary)
             #if SAYTYPE_MLX
-            Text("Mixing English & 中文? Choose Bilingual (English + 中文) in the menu bar.")
+            Text("Mixing English & 中文? Enable Bilingual mode on page 3 or in the menu bar.")
                 .font(.system(size: 13)).foregroundStyle(.secondary)
             #endif
         }
@@ -221,17 +288,20 @@ private struct WalkthroughView: View {
     }
 
     private var startup: some View {
-        VStack(alignment: .leading, spacing: 22) {
-            heading("Startup & permissions")
-            VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 14) {
+            heading("Setup & permissions")
+            #if SAYTYPE_MLX
+            bilingualCard
+            #endif
+            VStack(alignment: .leading, spacing: 6) {
                 Toggle("Start SayType at login", isOn: Binding(get: { model.loginEnabled }, set: model.setLogin))
                     .toggleStyle(.switch).font(.system(size: 15, weight: .semibold))
                 Text(model.loginEnabled
                      ? "Opens automatically after restart and sign-in."
                      : "Turn on to open automatically after restart and sign-in.")
-                    .font(.system(size: 14)).foregroundStyle(.secondary)
+                    .font(.system(size: 13)).foregroundStyle(.secondary)
                 if model.loginApproval {
-                    Text("Allow SayType in Login Items to finish turning this on.").font(.system(size: 13))
+                    Text("Allow SayType in Login Items to finish turning this on.").font(.system(size: 12))
                     Button("Open Login Items") { LoginItemController.openSettings() }
                 }
                 if !model.loginError.isEmpty {
@@ -239,19 +309,76 @@ private struct WalkthroughView: View {
                     Button("Open Login Items") { LoginItemController.openSettings() }
                 }
             }
-            .padding(18).background(accent.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Permissions").font(.system(size: 16, weight: .semibold))
+            .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+            .background(accent.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Permissions").font(.system(size: 15, weight: .semibold))
                 Text("Allow Microphone, Speech Recognition and Accessibility when prompted.")
-                    .font(.system(size: 14)).foregroundStyle(.secondary)
-                Button(model.requestingPermissions ? "Requesting…" : "Enable dictation…") { model.enablePermissions() }
-                    .disabled(model.requestingPermissions)
-                if !model.permissionMessage.isEmpty {
-                    Text(model.permissionMessage).font(.system(size: 12)).foregroundStyle(.secondary)
+                    .font(.system(size: 13)).foregroundStyle(.secondary)
+                HStack(spacing: 12) {
+                    Button(model.requestingPermissions ? "Requesting…" : "Enable dictation…") { model.enablePermissions() }
+                        .disabled(model.requestingPermissions)
+                    if !model.permissionMessage.isEmpty {
+                        Text(model.permissionMessage).font(.system(size: 12)).foregroundStyle(.secondary)
+                    }
                 }
             }
         }
     }
+
+    #if SAYTYPE_MLX
+    private var bilingualCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if model.isBilingualModelInstalled {
+                Toggle(
+                    "Bilingual (English + 中文)",
+                    isOn: Binding(
+                        get: { model.bilingualMode == .bilingual },
+                        set: { model.selectMode?($0 ? .bilingual : .appleFollowKeyboard) }
+                    )
+                )
+                .toggleStyle(.switch).font(.system(size: 15, weight: .semibold))
+                .disabled(model.isBilingualActionBusy)
+                Text(model.bilingualMode == .bilingual
+                     ? "Ready — speak English, Mandarin, or mix both in one recording."
+                     : "Model installed on this Mac. Turn on to mix English and Mandarin.")
+                    .font(.system(size: 13)).foregroundStyle(.secondary)
+            } else if case let .downloading(fraction) = model.bilingualDownloadState {
+                let percent = Int((max(0, min(1, fraction)) * 100).rounded())
+                Text("Bilingual (English + 中文)").font(.system(size: 15, weight: .semibold))
+                HStack(spacing: 10) {
+                    ProgressView(value: max(0, min(1, fraction))).frame(maxWidth: 260)
+                    Text("\(percent)%").font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Cancel") { model.cancelBilingualDownload?() }
+                }
+                Text("Switches on automatically when finished.")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+            } else {
+                HStack {
+                    Text("Bilingual (English + 中文)").font(.system(size: 15, weight: .semibold))
+                    Spacer()
+                    Button(bilingualDownloadFailed ? "Retry Download" : "Download & Enable") {
+                        model.startBilingualDownload?()
+                    }
+                    .disabled(model.isBilingualActionBusy)
+                }
+                Text("Mix English and Mandarin in one recording (~680 MB from Hugging Face; may not work from mainland China).")
+                    .font(.system(size: 13)).foregroundStyle(.secondary)
+                if case let .failed(message) = model.bilingualDownloadState {
+                    Text(message).font(.system(size: 12)).foregroundStyle(.red)
+                }
+            }
+        }
+        .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+        .background(accent.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var bilingualDownloadFailed: Bool {
+        if case .failed = model.bilingualDownloadState { return true }
+        return false
+    }
+    #endif
 
     private func heading(_ title: String, subtitle: String? = nil) -> some View {
         VStack(alignment: .leading, spacing: 8) {

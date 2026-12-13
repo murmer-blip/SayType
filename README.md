@@ -37,7 +37,7 @@ The release is signed with an Apple Development certificate and is not notarized
 
 ## First launch
 
-A three-page quick walkthrough opens once: click a text field, press `Option+Space`, wait for the orange microphone in the menu bar, speak, then press `Option+Space` again to paste. It also explains Caps Lock and lets you save private vocabulary hints and turn on **Start SayType at login**.
+A three-page quick walkthrough opens once: click a text field, press `Option+Space`, wait for the orange microphone in the menu bar, speak, then press `Option+Space` again to paste. It also explains Caps Lock and lets you save private vocabulary hints, download and enable **Bilingual (English + 中文)** (on Apple Silicon), and turn on **Start SayType at login**.
 
 The **Open walkthrough on launch** checkbox is off by default; first use always opens the walkthrough. Reopen it with **Quick Walkthrough…** in the SayType menu, or change **Show Walkthrough on Launch** there. The menu also has **Start at Login**.
 
