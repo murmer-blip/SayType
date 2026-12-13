@@ -183,7 +183,7 @@ public enum CompactEmojiCatalog {
     }
 
     private static func isBoundary(_ char: Character) -> Bool {
-        char == "\n" || char == "\r" || isEmojiCharacter(char) || ",.!?;:，。！？；：()[]\"“”（）".contains(char)
+        char.isNewline || isEmojiCharacter(char) || ",.!?;:，。！？；：()[]\"“”（）".contains(char)
     }
 
     private static func wordRanges(in text: String, range: Range<String.Index>) -> [Range<String.Index>] {

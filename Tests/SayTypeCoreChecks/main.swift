@@ -398,6 +398,7 @@ struct SayTypeCoreChecks {
         expect(CompactEmojiCatalog.replaceEmojiCommands(in: "Thumbs up emoji!") == "👍!")
         expect(CompactEmojiCatalog.replaceEmojiCommands(in: "Thumbs up emoji...") == "👍...")
         expect(CompactEmojiCatalog.replaceEmojiCommands(in: "Sounds great! Thumbs up emoji. Fire emoji.") == "Sounds great! 👍 🔥")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "Line 1\r\nThumbs up emoji.\r\nLine 2") == "Line 1\r\n👍\r\nLine 2")
 
         // Chinese aliases & triggers
         expect(CompactEmojiCatalog.replaceEmojiCommands(in: "太棒了！点赞表情。") == "太棒了！👍")
@@ -457,13 +458,27 @@ struct SayTypeCoreChecks {
         expect(SpokenCommandFormatter.format("你好，full stop。") == "你好。")
         expect(SpokenCommandFormatter.format("Items, open parenthesis, a and b, close parenthesis, are ready.") == "Items (a and b) are ready.")
         expect(SpokenCommandFormatter.format("测试，左括号，内容，右括号。") == "测试（内容）")
+        expect(SpokenCommandFormatter.format("左括号，测试，右括号。") == "（测试）")
+        expect(SpokenCommandFormatter.format("第一句。左括号，注释，右括号。") == "第一句。（注释）")
+        expect(SpokenCommandFormatter.format("预算，左括号，100，右括号。") == "预算（100）")
+        expect(SpokenCommandFormatter.format("测试，左括号，API，右括号。") == "测试（API）")
+        expect(SpokenCommandFormatter.format("Test, open parenthesis, 中文, close parenthesis.") == "Test (中文)")
+        expect(SpokenCommandFormatter.format("测试，左括号，内容，右括号，问号。") == "测试（内容）？")
+        expect(SpokenCommandFormatter.format("测试，左括号，内容，右括号，question mark.") == "测试（内容）？")
+        expect(SpokenCommandFormatter.format("Test, open parenthesis, a, open parenthesis, 中文, close parenthesis, close parenthesis.") == "Test (a (中文))")
         expect(SpokenCommandFormatter.format("Index, open bracket, 0, close bracket.") == "Index [0]")
         expect(SpokenCommandFormatter.format("He said, open quote, hello, close quote.") == "He said \"hello\"")
 
-        // Duplicate punctuation collapse & chained commands
+        // Duplicate punctuation collapse, spaced trailing punctuation, CRLF boundaries & chained commands
         expect(SpokenCommandFormatter.format("? Question mark.") == "?")
         expect(SpokenCommandFormatter.format("Are you ready? Question mark.") == "Are you ready?")
         expect(SpokenCommandFormatter.format("Are you ready, question mark?") == "Are you ready?")
+        expect(SpokenCommandFormatter.format("Are you ready, question mark ?") == "Are you ready?")
+        expect(SpokenCommandFormatter.format("Are you ready, question mark . Next.") == "Are you ready? Next.")
+        expect(SpokenCommandFormatter.format("Are you ready, question mark   \nNext.") == "Are you ready?   \nNext.")
+        expect(SpokenCommandFormatter.format("First. New line . Second.") == "First.\nSecond.")
+        expect(SpokenCommandFormatter.format("Line 1\r\nOpen parenthesis, a, close parenthesis.") == "Line 1\r\n(a)")
+        expect(SpokenCommandFormatter.format("First. New line\r\nSecond.") == "First.\n\r\nSecond.")
         expect(SpokenCommandFormatter.format("你好？问号。") == "你好？")
         expect(SpokenCommandFormatter.format("Wow! Exclamation mark.") == "Wow!")
         expect(SpokenCommandFormatter.format("Wait... Ellipsis.") == "Wait...")
@@ -492,6 +507,9 @@ struct SayTypeCoreChecks {
         expect(BilingualTranscriptPostProcessor.process("Say literal new line. New line. Done.", vocabulary: emptyVocab) == "Say new line.\nDone.")
         expect(BilingualTranscriptPostProcessor.process("Literal face with tears of joy emoji. Fire emoji.", vocabulary: emptyVocab) == "face with tears of joy emoji. 🔥")
         expect(BilingualTranscriptPostProcessor.process("literal 换行", vocabulary: emptyVocab) == "换行")
+        expect(BilingualTranscriptPostProcessor.process("literal 换行，question mark.", vocabulary: emptyVocab) == "换行？")
+        expect(BilingualTranscriptPostProcessor.process("literal 换行，问号。", vocabulary: emptyVocab) == "换行？")
+        expect(BilingualTranscriptPostProcessor.process("literal new line, question mark.", vocabulary: emptyVocab) == "new line?")
         expect(BilingualTranscriptPostProcessor.process("literal 点赞表情", vocabulary: emptyVocab) == "点赞表情")
 
         // Ordinary prose with "literal" is untouched

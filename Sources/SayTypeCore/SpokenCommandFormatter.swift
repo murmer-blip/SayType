@@ -49,8 +49,9 @@ public enum SpokenCommandFormatter {
         pattern: "(?i)(?:\\p{Zs}+emojis?(?!\(DomainVocabulary.nonCJKWordCharacterClass))|\\p{Zs}*(?:表情符号|表情))"
     )
     private static let clausePunctuation: Set<Character> = [",", ".", "!", "?", ";", ":", "，", "。", "！", "？", "；", "："]
+    private static let fullWidthCJKPunctuation: Set<Character> = ["，", "。", "！", "？", "；", "：", "）"]
     private static let noSpaceBeforeOpening: Set<Character> = [
-        "\n", "\r", "\t", " ", "(", "[", "（", "\"", "“", "‘", "「", "『", "《", "【", "，", "。", "！", "？", "；", "：",
+        "\t", " ", "(", "[", "（", "\"", "“", "‘", "「", "『", "《", "【", "，", "。", "！", "？", "；", "：",
     ]
 
     public static func format(_ text: String) -> String {
@@ -61,6 +62,7 @@ public enum SpokenCommandFormatter {
         var output = ""
         var cursor = text.startIndex
         var lastBoundaryCommandEnd: String.Index?
+        var openParenFullWidthStack: [Bool] = []
 
         for match in matches {
             guard let range = Range(match.range, in: text), range.lowerBound >= cursor else { continue }
@@ -68,16 +70,25 @@ public enum SpokenCommandFormatter {
             output.append(contentsOf: between)
 
             let afterBoundaryCmd = lastBoundaryCommandEnd == cursor && between.allSatisfy { $0 == " " || $0 == "\t" }
-            guard let kind = table.lookup[normalize(String(text[range])).lowercased()],
+            let matchedText = text[range]
+            guard let kind = table.lookup[normalize(String(matchedText)).lowercased()],
                   afterBoundaryCmd || hasLeftBoundary(in: output),
                   hasRightBoundary(in: text, at: range.upperBound) else {
-                output.append(contentsOf: text[range])
+                output.append(contentsOf: matchedText)
                 cursor = range.upperBound
                 lastBoundaryCommandEnd = nil
                 continue
             }
 
-            cursor = apply(kind, to: &output, source: text, after: range.upperBound)
+            let isCJKCommand = matchedText.unicodeScalars.contains(where: isCJKScriptScalar)
+            cursor = apply(
+                kind,
+                isCJKCommand: isCJKCommand,
+                to: &output,
+                source: text,
+                after: range.upperBound,
+                openParenFullWidthStack: &openParenFullWidthStack
+            )
             if case .opening = kind { lastBoundaryCommandEnd = nil } else { lastBoundaryCommandEnd = cursor }
         }
         output.append(contentsOf: text[cursor...])
@@ -101,7 +112,14 @@ public enum SpokenCommandFormatter {
         return end
     }
 
-    private static func apply(_ kind: CommandKind, to output: inout String, source: String, after end: String.Index) -> String.Index {
+    private static func apply(
+        _ kind: CommandKind,
+        isCJKCommand: Bool,
+        to output: inout String,
+        source: String,
+        after end: String.Index,
+        openParenFullWidthStack: inout [Bool]
+    ) -> String.Index {
         trimTrailingHorizontalSpaces(&output)
         switch kind {
         case .whitespace(let value):
@@ -113,37 +131,54 @@ public enum SpokenCommandFormatter {
             let isDup = output.hasSuffix(ascii) || output.hasSuffix(cjk) || (ascii == "..." && output.hasSuffix("…"))
             if !isDup {
                 if !consumeTrailingComma(&output) { consumeSingleTrailingPeriod(&output) }
-                let precededByCJK = output.unicodeScalars.last.map(isCJKScriptScalar) ?? false
-                output.append(precededByCJK ? cjk : ascii)
+                let useFullWidth = isCJKCommand || isPrecededByCJK(output)
+                output.append(useFullWidth ? cjk : ascii)
             }
             if let afterDup = consumeMatchingTerminal(in: source, from: end, ascii: ascii, cjk: cjk) { return afterDup }
             return consumeAutoTrailingPunctuation(in: source, from: end)
 
         case .opening(let ascii, let cjk):
             consumeTrailingComma(&output)
-            let precededByCJK = output.unicodeScalars.last.map(isCJKScriptScalar) ?? false
-            if let last = output.last, !precededByCJK, !noSpaceBeforeOpening.contains(last) { output.append(" ") }
-            output.append(precededByCJK ? cjk : ascii)
+            let useFullWidth = isCJKCommand || isPrecededByCJK(output)
+            if let last = output.last, !useFullWidth, !last.isNewline, !noSpaceBeforeOpening.contains(last) {
+                output.append(" ")
+            }
+            if ascii == "(" {
+                openParenFullWidthStack.append(useFullWidth)
+            }
+            output.append(useFullWidth ? cjk : ascii)
             return skipHorizontalSpaces(in: source, from: consumeAutoTrailingPunctuation(in: source, from: end))
 
         case .closing(let ascii, let cjk):
             consumeTrailingComma(&output)
-            let precededByCJK = output.unicodeScalars.last.map(isCJKScriptScalar) ?? false
-            output.append(precededByCJK ? cjk : ascii)
+            let useFullWidth: Bool
+            if ascii == ")", let matchedFullWidth = openParenFullWidthStack.popLast() {
+                useFullWidth = matchedFullWidth
+            } else {
+                useFullWidth = isCJKCommand || isPrecededByCJK(output)
+            }
+            output.append(useFullWidth ? cjk : ascii)
             return consumeAutoTrailingPunctuation(in: source, from: end)
         }
     }
 
+    private static func isPrecededByCJK(_ output: String) -> Bool {
+        guard let lastChar = output.last else { return false }
+        if fullWidthCJKPunctuation.contains(lastChar) { return true }
+        guard let lastScalar = output.unicodeScalars.last else { return false }
+        return isCJKScriptScalar(lastScalar) || lastScalar == BilingualTranscriptPostProcessor.cjkLiteralClosingSentinel
+    }
+
     private static func hasLeftBoundary(in output: String) -> Bool {
         guard let ch = output.last(where: { $0 != " " && $0 != "\t" }) else { return true }
-        return ch == "\n" || ch == "\r" || clausePunctuation.contains(ch) || CompactEmojiCatalog.isEmojiCharacter(ch)
+        return ch.isNewline || clausePunctuation.contains(ch) || CompactEmojiCatalog.isEmojiCharacter(ch)
     }
 
     private static func hasRightBoundary(in text: String, at index: String.Index) -> Bool {
         let next = skipHorizontalSpaces(in: text, from: index)
         guard next < text.endIndex else { return true }
         let ch = text[next]
-        return ch == "\n" || ch == "\r" || clausePunctuation.contains(ch)
+        return ch.isNewline || clausePunctuation.contains(ch)
     }
 
     private static func trimTrailingHorizontalSpaces(_ text: inout String) {
@@ -166,19 +201,21 @@ public enum SpokenCommandFormatter {
     }
 
     private static func consumeMatchingTerminal(in text: String, from index: String.Index, ascii: String, cjk: String) -> String.Index? {
-        let slice = text[index...]
-        if slice.hasPrefix(ascii) { return text.index(index, offsetBy: ascii.count) }
-        if slice.hasPrefix(cjk) { return text.index(index, offsetBy: cjk.count) }
-        if ascii == "..." && slice.hasPrefix("…") { return text.index(after: index) }
+        let trimmed = skipHorizontalSpaces(in: text, from: index)
+        let slice = text[trimmed...]
+        if slice.hasPrefix(ascii) { return text.index(trimmed, offsetBy: ascii.count) }
+        if slice.hasPrefix(cjk) { return text.index(trimmed, offsetBy: cjk.count) }
+        if ascii == "..." && slice.hasPrefix("…") { return text.index(after: trimmed) }
         return nil
     }
 
     private static func consumeAutoTrailingPunctuation(in text: String, from index: String.Index) -> String.Index {
-        guard index < text.endIndex else { return index }
-        let ch = text[index]
-        if ch == "," || ch == "，" || ch == "。" { return text.index(after: index) }
+        let trimmed = skipHorizontalSpaces(in: text, from: index)
+        guard trimmed < text.endIndex else { return index }
+        let ch = text[trimmed]
+        if ch == "," || ch == "，" || ch == "。" { return text.index(after: trimmed) }
         if ch == "." {
-            let next = text.index(after: index)
+            let next = text.index(after: trimmed)
             if next == text.endIndex || text[next] != "." { return next }
         }
         return index

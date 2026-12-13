@@ -8,6 +8,8 @@ import Foundation
 /// 4. Restore protected literal spans
 /// 5. Domain vocabulary phrase rewrites (`DomainVocabulary.rewrite(_:)`)
 public enum BilingualTranscriptPostProcessor {
+    static let cjkLiteralClosingSentinel: Unicode.Scalar = "\u{E002}"
+
     private static let literalPrefixRegex = try! NSRegularExpression(
         pattern: "(?i)(?<!\(DomainVocabulary.nonCJKWordCharacterClass))literal\\p{Zs}+"
     )
@@ -50,8 +52,11 @@ public enum BilingualTranscriptPostProcessor {
             }
 
             output.append(contentsOf: text[cursor..<prefixRange.lowerBound])
-            let token = "\(sentinelPrefix)\(placeholders.count)\u{E001}"
-            placeholders.append((token: token, literal: String(text[phraseStart..<phraseEnd])))
+            let literal = String(text[phraseStart..<phraseEnd])
+            let endsWithCJK = literal.unicodeScalars.last.map(isCJKScriptScalar) ?? false
+            let closingSentinel = endsWithCJK ? String(cjkLiteralClosingSentinel) : "\u{E001}"
+            let token = "\(sentinelPrefix)\(placeholders.count)\(closingSentinel)"
+            placeholders.append((token: token, literal: literal))
             output.append(token)
             cursor = phraseEnd
         }
