@@ -215,7 +215,7 @@ final class DictationCoordinator {
     }
 
     private func stopAndPaste() async {
-        let engine = sessionEngine ?? activeEngine
+        guard case .recording = state, let engine = sessionEngine else { return }
         let partial = engine.currentText
         do {
             AppLog.write("stop recording requested mode=\(currentMode.rawValue)")
