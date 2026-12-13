@@ -82,18 +82,21 @@ public struct Qwen3ASRAudioConfig: Decodable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.numMelBins = try c.decodeIfPresent(Int.self, forKey: .numMelBins) ?? 128
-        self.encoderLayers = try c.decodeIfPresent(Int.self, forKey: .encoderLayers) ?? 18
-        self.encoderAttentionHeads = try c.decodeIfPresent(Int.self, forKey: .encoderAttentionHeads) ?? 14
-        self.encoderFFNDim = try c.decodeIfPresent(Int.self, forKey: .encoderFFNDim) ?? 3584
-        self.dModel = try c.decodeIfPresent(Int.self, forKey: .dModel) ?? 896
-        self.downsampleHiddenSize = try c.decodeIfPresent(Int.self, forKey: .downsampleHiddenSize) ?? 480
-        self.maxSourcePositions = try c.decodeIfPresent(Int.self, forKey: .maxSourcePositions) ?? 1500
-        self.nWindow = try c.decodeIfPresent(Int.self, forKey: .nWindow) ?? 50
-        self.nWindowInfer = try c.decodeIfPresent(Int.self, forKey: .nWindowInfer) ?? 800
-        self.convChunkSize = try c.decodeIfPresent(Int.self, forKey: .convChunkSize) ?? 500
-        self.outputDim = try c.decodeIfPresent(Int.self, forKey: .outputDim) ?? 1024
-        self.scaleEmbedding = try c.decodeIfPresent(Bool.self, forKey: .scaleEmbedding) ?? false
+        let d = Self()
+        self.init(
+            numMelBins: try c.decodeIfPresent(Int.self, forKey: .numMelBins) ?? d.numMelBins,
+            encoderLayers: try c.decodeIfPresent(Int.self, forKey: .encoderLayers) ?? d.encoderLayers,
+            encoderAttentionHeads: try c.decodeIfPresent(Int.self, forKey: .encoderAttentionHeads) ?? d.encoderAttentionHeads,
+            encoderFFNDim: try c.decodeIfPresent(Int.self, forKey: .encoderFFNDim) ?? d.encoderFFNDim,
+            dModel: try c.decodeIfPresent(Int.self, forKey: .dModel) ?? d.dModel,
+            downsampleHiddenSize: try c.decodeIfPresent(Int.self, forKey: .downsampleHiddenSize) ?? d.downsampleHiddenSize,
+            maxSourcePositions: try c.decodeIfPresent(Int.self, forKey: .maxSourcePositions) ?? d.maxSourcePositions,
+            nWindow: try c.decodeIfPresent(Int.self, forKey: .nWindow) ?? d.nWindow,
+            nWindowInfer: try c.decodeIfPresent(Int.self, forKey: .nWindowInfer) ?? d.nWindowInfer,
+            convChunkSize: try c.decodeIfPresent(Int.self, forKey: .convChunkSize) ?? d.convChunkSize,
+            outputDim: try c.decodeIfPresent(Int.self, forKey: .outputDim) ?? d.outputDim,
+            scaleEmbedding: try c.decodeIfPresent(Bool.self, forKey: .scaleEmbedding) ?? d.scaleEmbedding
+        )
     }
 }
 
@@ -152,17 +155,20 @@ public struct Qwen3ASRTextConfig: Decodable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.vocabSize = try c.decodeIfPresent(Int.self, forKey: .vocabSize) ?? 151_936
-        self.hiddenSize = try c.decodeIfPresent(Int.self, forKey: .hiddenSize) ?? 1024
-        self.intermediateSize = try c.decodeIfPresent(Int.self, forKey: .intermediateSize) ?? 3072
-        self.numHiddenLayers = try c.decodeIfPresent(Int.self, forKey: .numHiddenLayers) ?? 28
-        self.numAttentionHeads = try c.decodeIfPresent(Int.self, forKey: .numAttentionHeads) ?? 16
-        self.numKeyValueHeads = try c.decodeIfPresent(Int.self, forKey: .numKeyValueHeads) ?? 8
-        self.headDim = try c.decodeIfPresent(Int.self, forKey: .headDim) ?? 128
-        self.rmsNormEps = try c.decodeIfPresent(Float.self, forKey: .rmsNormEps) ?? 1e-6
-        self.ropeTheta = try c.decodeIfPresent(Float.self, forKey: .ropeTheta) ?? 1_000_000
-        self.tieWordEmbeddings = try c.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings) ?? true
-        self.maxPositionEmbeddings = try c.decodeIfPresent(Int.self, forKey: .maxPositionEmbeddings) ?? 65_536
+        let d = Self()
+        self.init(
+            vocabSize: try c.decodeIfPresent(Int.self, forKey: .vocabSize) ?? d.vocabSize,
+            hiddenSize: try c.decodeIfPresent(Int.self, forKey: .hiddenSize) ?? d.hiddenSize,
+            intermediateSize: try c.decodeIfPresent(Int.self, forKey: .intermediateSize) ?? d.intermediateSize,
+            numHiddenLayers: try c.decodeIfPresent(Int.self, forKey: .numHiddenLayers) ?? d.numHiddenLayers,
+            numAttentionHeads: try c.decodeIfPresent(Int.self, forKey: .numAttentionHeads) ?? d.numAttentionHeads,
+            numKeyValueHeads: try c.decodeIfPresent(Int.self, forKey: .numKeyValueHeads) ?? d.numKeyValueHeads,
+            headDim: try c.decodeIfPresent(Int.self, forKey: .headDim) ?? d.headDim,
+            rmsNormEps: try c.decodeIfPresent(Float.self, forKey: .rmsNormEps) ?? d.rmsNormEps,
+            ropeTheta: try c.decodeIfPresent(Float.self, forKey: .ropeTheta) ?? d.ropeTheta,
+            tieWordEmbeddings: try c.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings) ?? d.tieWordEmbeddings,
+            maxPositionEmbeddings: try c.decodeIfPresent(Int.self, forKey: .maxPositionEmbeddings) ?? d.maxPositionEmbeddings
+        )
     }
 }
 
@@ -277,20 +283,28 @@ public struct Qwen3ASRConfig: Sendable, Equatable {
 
     /// Parses Qwen3-ASR's `language <Lang><asr_text><transcript>` output format.
     public func parseASROutput(_ rawText: String) -> (language: String?, text: String) {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         let marker = "<asr_text>"
-        if rawText.hasPrefix("language "), let markerRange = rawText.range(of: marker) {
-            let langStart = rawText.index(rawText.startIndex, offsetBy: "language ".count)
-            let rawLang = String(rawText[langStart..<markerRange.lowerBound])
+        if trimmed.hasPrefix("language "), let markerRange = trimmed.range(of: marker) {
+            let langStart = trimmed.index(trimmed.startIndex, offsetBy: "language ".count)
+            let rawLang = String(trimmed[langStart..<markerRange.lowerBound])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let transcript = String(rawText[markerRange.upperBound...])
+            let transcript = String(trimmed[markerRange.upperBound...])
             if rawLang.lowercased() == "none" {
                 return (nil, transcript)
             }
             return (normalizeLanguage(rawLang), transcript)
         }
-        if let markerRange = rawText.range(of: marker) {
-            return (nil, String(rawText[markerRange.upperBound...]))
+        if let markerRange = trimmed.range(of: marker) {
+            return (nil, String(trimmed[markerRange.upperBound...]))
         }
-        return (nil, rawText)
+        if trimmed.lowercased().hasPrefix("language ") {
+            let rest = trimmed.dropFirst("language ".count)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if rest.lowercased() == "none" {
+                return (nil, "")
+            }
+        }
+        return (nil, trimmed)
     }
 }

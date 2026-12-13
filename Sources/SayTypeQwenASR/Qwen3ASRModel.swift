@@ -4,14 +4,11 @@ import MLXNN
 
 public enum Qwen3ASRModelError: Error, LocalizedError {
     case missingModelFile(URL)
-    case emptyAudio
 
     public var errorDescription: String? {
         switch self {
         case .missingModelFile(let url):
             return "Required Qwen3-ASR model file not found: \(url.path)"
-        case .emptyAudio:
-            return "Audio input is empty"
         }
     }
 }
@@ -182,6 +179,9 @@ final class Qwen3ASRModel: Module {
 
             let tokenId = Int(currentToken.item(Int32.self))
             if eosIds.contains(tokenId) {
+                if let nextToken {
+                    eval(nextToken)
+                }
                 break
             }
             generatedIds.append(tokenId)

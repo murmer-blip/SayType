@@ -72,9 +72,9 @@ public final class Qwen3ASRMelSpectrogram: @unchecked Sendable {
             return [(samples, 0.0)]
         }
 
-        let maxChunkSamples = Int(chunkDuration * Double(sampleRate))
-        let minChunkSamples = Int(minChunkDuration * Double(sampleRate))
-        let searchSamples = Int(searchExpandSeconds * Double(sampleRate))
+        let maxChunkSamples = max(1, Int(chunkDuration * Double(sampleRate)))
+        let minChunkSamples = max(1, Int(minChunkDuration * Double(sampleRate)))
+        let searchSamples = max(0, Int(searchExpandSeconds * Double(sampleRate)))
         let windowSamples = max(1, Int(minWindowMs * Double(sampleRate) / 1000.0))
 
         var chunks: [(samples: [Float], offsetSeconds: Double)] = []

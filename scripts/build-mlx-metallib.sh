@@ -7,26 +7,19 @@ PINNED_MLX_SWIFT_VERSION="0.33.1"
 METAL_DIR="${1:-${MLX_METAL_DIR:-$ROOT_DIR/.build/checkouts/mlx-swift/Source/Cmlx/mlx-generated/metal}}"
 CACHE_ROOT="${MLX_METALLIB_CACHE_DIR:-$ROOT_DIR/.build/mlx-metallib-cache}"
 
-find_metal_tool() {
-  local tool="$1"
-  local path=""
-  if path="$(xcrun -sdk macosx --find "$tool" 2>/dev/null)" && [[ -n "$path" ]]; then
-    printf '%s\n' "$path"
-    return 0
+XCODE_DEV_DIR="/Applications/Xcode.app/Contents/Developer"
+
+if ! xcrun -sdk macosx --find metal >/dev/null 2>&1; then
+  if [[ -d "$XCODE_DEV_DIR" ]]; then
+    export DEVELOPER_DIR="$XCODE_DEV_DIR"
   fi
-  if [[ -d "/Applications/Xcode.app/Contents/Developer" ]]; then
-    if path="$(DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer" xcrun -sdk macosx --find "$tool" 2>/dev/null)" && [[ -n "$path" ]]; then
-      printf '%s\n' "$path"
-      return 0
-    fi
-  fi
-  return 1
-}
+fi
 
 METAL_BIN=""
 METALLIB_BIN=""
 
-if ! METAL_BIN="$(find_metal_tool metal)" || ! METALLIB_BIN="$(find_metal_tool metallib)"; then
+if ! METAL_BIN="$(xcrun -sdk macosx --find metal 2>/dev/null)" || [[ -z "$METAL_BIN" ]] \
+   || ! METALLIB_BIN="$(xcrun -sdk macosx --find metallib 2>/dev/null)" || [[ -z "$METALLIB_BIN" ]]; then
   cat >&2 <<'EOF'
 error: Metal shader compiler (`metal` / `metallib`) not found via `xcrun -sdk macosx`.
 Install Xcode's Metal Toolchain component and retry:
@@ -36,8 +29,10 @@ EOF
 fi
 
 if ! "$METAL_BIN" --version >/dev/null 2>&1; then
-  if [[ -d "/Applications/Xcode.app/Contents/Developer" ]]; then
-    export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+  if [[ -d "$XCODE_DEV_DIR" && "${DEVELOPER_DIR:-}" != "$XCODE_DEV_DIR" ]]; then
+    export DEVELOPER_DIR="$XCODE_DEV_DIR"
+    METAL_BIN="$(xcrun -sdk macosx --find metal 2>/dev/null || printf '%s' "$METAL_BIN")"
+    METALLIB_BIN="$(xcrun -sdk macosx --find metallib 2>/dev/null || printf '%s' "$METALLIB_BIN")"
   fi
   if ! "$METAL_BIN" --version >/dev/null 2>&1; then
     cat >&2 <<'EOF'
@@ -88,7 +83,8 @@ if [[ -f "$OUT_METALLIB" ]]; then
 fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/saytype-mlx-metallib.XXXXXX")"
-trap 'rm -rf "$TMP_DIR"' EXIT
+STAGED_METALLIB=""
+trap 'rm -rf "$TMP_DIR"; if [[ -n "$STAGED_METALLIB" ]]; then rm -f "$STAGED_METALLIB"; fi' EXIT
 
 METAL_FILES=()
 while IFS= read -r file; do
@@ -126,8 +122,10 @@ if [[ "$FAILED" -ne 0 ]]; then
 fi
 
 mkdir -p "$CACHE_DIR"
-TMP_METALLIB="$TMP_DIR/default.metallib"
-"$METALLIB_BIN" "${AIR_FILES[@]}" -o "$TMP_METALLIB"
-mv -f "$TMP_METALLIB" "$OUT_METALLIB"
+STAGED_METALLIB="$(mktemp "$CACHE_DIR/.default.metallib.XXXXXX")"
+"$METALLIB_BIN" "${AIR_FILES[@]}" -o "$STAGED_METALLIB"
+chmod 644 "$STAGED_METALLIB"
+mv -f "$STAGED_METALLIB" "$OUT_METALLIB"
+STAGED_METALLIB=""
 
 printf '%s\n' "$OUT_METALLIB"

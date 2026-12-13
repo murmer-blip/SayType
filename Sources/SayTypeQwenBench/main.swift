@@ -150,11 +150,12 @@ func loadWAV16kMono(url: URL) throws -> [Float] {
         let sampleCount = (range.upperBound - range.lowerBound) / (2 * ch)
         var out = [Float](repeating: 0, count: sampleCount)
         data.withUnsafeBytes { raw in
-            let ptr = raw.baseAddress!.advanced(by: range.lowerBound).assumingMemoryBound(to: Int16.self)
             for i in 0..<sampleCount {
                 var acc: Float = 0
                 for c in 0..<ch {
-                    acc += Float(Int16(littleEndian: ptr[i * ch + c])) / 32768.0
+                    let byteOffset = range.lowerBound + (i * ch + c) * 2
+                    let sample = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: byteOffset, as: Int16.self))
+                    acc += Float(sample) / 32768.0
                 }
                 out[i] = acc / Float(ch)
             }
@@ -164,11 +165,12 @@ func loadWAV16kMono(url: URL) throws -> [Float] {
         let sampleCount = (range.upperBound - range.lowerBound) / (4 * ch)
         var out = [Float](repeating: 0, count: sampleCount)
         data.withUnsafeBytes { raw in
-            let ptr = raw.baseAddress!.advanced(by: range.lowerBound).assumingMemoryBound(to: UInt32.self)
             for i in 0..<sampleCount {
                 var acc: Float = 0
                 for c in 0..<ch {
-                    acc += Float(bitPattern: UInt32(littleEndian: ptr[i * ch + c]))
+                    let byteOffset = range.lowerBound + (i * ch + c) * 4
+                    let bits = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: byteOffset, as: UInt32.self))
+                    acc += Float(bitPattern: bits)
                 }
                 out[i] = acc / Float(ch)
             }
@@ -195,12 +197,6 @@ func isCJKScalar(_ scalar: UnicodeScalar) -> Bool {
 
 func hasCJK(_ text: String) -> Bool {
     text.unicodeScalars.contains(where: isCJKScalar)
-}
-
-func hasLatin(_ text: String) -> Bool {
-    text.unicodeScalars.contains { v in
-        (0x41...0x5A).contains(v.value) || (0x61...0x7A).contains(v.value)
-    }
 }
 
 func tokenizeMixed(_ text: String) -> [String] {
@@ -449,7 +445,11 @@ func computeReferenceMelFrames(samples: [Float], frameIndices: [Int]) -> [[Doubl
 
 // MARK: - Optional Python Subprocess Helper (when --python is provided)
 
-func runPythonHelper(pythonBin: String, script: String, args: [String]) -> (status: Int32, stdout: String, stderr: String)? {
+final class PipeDataBox: @unchecked Sendable {
+    var data = Data()
+}
+
+func runPythonHelper(pythonBin: String, script: String, args: [String]) -> (status: Int32, stdout: Data, stderr: Data)? {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: pythonBin)
     process.arguments = ["-c", script] + args
@@ -459,10 +459,26 @@ func runPythonHelper(pythonBin: String, script: String, args: [String]) -> (stat
     process.standardError = errPipe
     do {
         try process.run()
+        let group = DispatchGroup()
+        let outBox = PipeDataBox()
+        let errBox = PipeDataBox()
+        let outHandle = outPipe.fileHandleForReading
+        let errHandle = errPipe.fileHandleForReading
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outBox.data = outHandle.readDataToEndOfFile()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errBox.data = errHandle.readDataToEndOfFile()
+            group.leave()
+        }
+
+        group.wait()
         process.waitUntilExit()
-        let out = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        let err = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        return (process.terminationStatus, out, err)
+        return (process.terminationStatus, outBox.data, errBox.data)
     } catch {
         return nil
     }
@@ -645,6 +661,9 @@ enum SayTypeQwenBenchMain {
             modelDirectoryProvider: { cli.modelDir },
             metallibURL: cli.metallibURL
         )
+        // Regression check: unloading before first load must not initialize MLX or bypass metallibURL.
+        await runtime.unload(reason: "pre_first_load_check")
+        let initializedAfterPreLoadUnload = await runtime.isMLXInitialized()
 
         // ============================================================
         // CHECK 1: Tokenizer Parity Check
@@ -708,7 +727,7 @@ enum SayTypeQwenBenchMain {
             let jsonTexts = String(decoding: try JSONEncoder().encode(tokenizerTestStrings), as: UTF8.self)
             if let res = runPythonHelper(pythonBin: py, script: pyScript, args: [cli.modelDir.path, jsonTexts]),
                res.status == 0,
-               let pyIds = try? JSONDecoder().decode([[Int]].self, from: Data(res.stdout.utf8)),
+               let pyIds = try? JSONDecoder().decode([[Int]].self, from: res.stdout),
                pyIds.count == tokenizerTestStrings.count {
                 tokenizerPythonVerified = true
                 for (idx, s) in tokenizerTestStrings.enumerated() {
@@ -733,8 +752,10 @@ enum SayTypeQwenBenchMain {
         // CHECK 2: Mel Spectrogram Parity Check (max_abs_diff < 1e-3)
         // ============================================================
         print("\n[Check 2] Whisper Mel Spectrogram parity check...")
-        let melClip = corpus[0]
-        let melSamples = audioById[melClip.id]!
+        guard let melClip = corpus.first, let melSamples = audioById[melClip.id] else {
+            fputs("  FAIL corpus is empty; cannot run mel spectrogram parity check\n", stderr)
+            exit(1)
+        }
         let swiftMel = await runtime.extractMelFeatures(samples: melSamples)
         let expectedFrames = melSamples.count / 160
         guard swiftMel.bins == 128 && swiftMel.frames == expectedFrames else {
@@ -760,25 +781,22 @@ enum SayTypeQwenBenchMain {
             sys.stdout.buffer.write(struct.pack("<II", feats.shape[0], feats.shape[1]))
             sys.stdout.buffer.write(feats.tobytes())
             """
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: py)
-            process.arguments = ["-c", pyMelScript, cli.modelDir.path, melClip.wavPath]
-            let outPipe = Pipe()
-            let errPipe = Pipe()
-            process.standardOutput = outPipe
-            process.standardError = errPipe
-            try? process.run()
-            let rawData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            if process.terminationStatus == 0 && rawData.count >= 8 {
-                let pyBins = Int(rawData.withUnsafeBytes { $0.load(fromByteOffset: 0, as: UInt32.self) })
-                let pyFrames = Int(rawData.withUnsafeBytes { $0.load(fromByteOffset: 4, as: UInt32.self) })
+            if let res = runPythonHelper(pythonBin: py, script: pyMelScript, args: [cli.modelDir.path, melClip.wavPath]),
+               res.status == 0, res.stdout.count >= 8 {
+                let rawData = res.stdout
+                let pyBins = Int(rawData.withUnsafeBytes {
+                    UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self))
+                })
+                let pyFrames = Int(rawData.withUnsafeBytes {
+                    UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self))
+                })
                 if pyBins == swiftMel.bins && pyFrames == swiftMel.frames && rawData.count == 8 + pyBins * pyFrames * 4 {
                     melPythonVerified = true
                     rawData.withUnsafeBytes { raw in
-                        let ptr = raw.baseAddress!.advanced(by: 8).assumingMemoryBound(to: Float.self)
                         for idx in 0..<(pyBins * pyFrames) {
-                            let diff = abs(Double(swiftMel.values[idx]) - Double(ptr[idx]))
+                            let bits = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 8 + idx * 4, as: UInt32.self))
+                            let pyVal = Float(bitPattern: bits)
+                            let diff = abs(Double(swiftMel.values[idx]) - Double(pyVal))
                             if diff > maxAbsDiff { maxAbsDiff = diff }
                         }
                     }
@@ -1035,6 +1053,65 @@ enum SayTypeQwenBenchMain {
         ))
         guard parallelReloadPassed else {
             fputs("  FAIL parallel reload / session lease check\n", stderr)
+            exit(1)
+        }
+
+        // Regression checks: parseASROutput("language None"), unload before first load, pressure-generation ordering.
+        let cfg = Qwen3ASRConfig()
+        let parsedBareNone = cfg.parseASROutput("language None")
+        let parsedWhitespaceNone = cfg.parseASROutput("  language none \n")
+        let parsedLeadingSpace = cfg.parseASROutput("  language English<asr_text>Hello world")
+        let parsedNoneWithMarker = cfg.parseASROutput("language None<asr_text>")
+        let parsedChinese = cfg.parseASROutput("language Chinese<asr_text>你好")
+        let parseChecksPassed =
+            parsedBareNone.language == nil && parsedBareNone.text.isEmpty
+            && parsedWhitespaceNone.language == nil && parsedWhitespaceNone.text.isEmpty
+            && parsedLeadingSpace.language == "English" && parsedLeadingSpace.text == "Hello world"
+            && parsedNoneWithMarker.language == nil && parsedNoneWithMarker.text.isEmpty
+            && parsedChinese.language == "Chinese" && parsedChinese.text == "你好"
+
+        let probeRuntime = Qwen3ASRRuntime(
+            modelDirectoryProvider: { cli.modelDir },
+            metallibURL: cli.metallibURL
+        )
+        await probeRuntime.unload(reason: "before_first_load")
+        let probeUninitializedAfterUnload = !(await probeRuntime.isMLXInitialized())
+
+        // Out-of-order pressure generations must not overwrite newer pressure levels or initialize MLX.
+        await probeRuntime.handleMemoryPressure(.normal, generation: 2)
+        let levelAfterGen2 = await probeRuntime.currentMemoryPressureLevel
+        await probeRuntime.handleMemoryPressure(.warning, generation: 1) // stale
+        let levelAfterStaleGen1 = await probeRuntime.currentMemoryPressureLevel
+        await probeRuntime.handleMemoryPressure(.critical, generation: 3)
+        let levelAfterGen3 = await probeRuntime.currentMemoryPressureLevel
+        let probeStillUninitializedAfterCritical = !(await probeRuntime.isMLXInitialized())
+        await probeRuntime.handleMemoryPressure(.warning, generation: 2) // stale
+        let levelAfterStaleGen2 = await probeRuntime.currentMemoryPressureLevel
+        await probeRuntime.handleMemoryPressure(.normal, generation: 4)
+        let levelAfterGen4 = await probeRuntime.currentMemoryPressureLevel
+
+        let pressureOrderingPassed =
+            levelAfterGen2 == .normal
+            && levelAfterStaleGen1 == .normal
+            && levelAfterGen3 == .critical
+            && probeStillUninitializedAfterCritical
+            && levelAfterStaleGen2 == .critical
+            && levelAfterGen4 == .normal
+
+        let regressionChecksPassed =
+            !initializedAfterPreLoadUnload
+            && parseChecksPassed
+            && probeUninitializedAfterUnload
+            && pressureOrderingPassed
+
+        print(String(
+            format: "  Regression checks: parseASROutput=%@ unloadBeforeInit=%@ pressureGeneration=%@",
+            parseChecksPassed ? "PASS" : "FAIL",
+            (!initializedAfterPreLoadUnload && probeUninitializedAfterUnload) ? "PASS" : "FAIL",
+            pressureOrderingPassed ? "PASS" : "FAIL"
+        ))
+        guard regressionChecksPassed else {
+            fputs("  FAIL regression checks (parse=\(parseChecksPassed), unloadBeforeInit=\(!initializedAfterPreLoadUnload && probeUninitializedAfterUnload), pressure=\(pressureOrderingPassed))\n", stderr)
             exit(1)
         }
         print("  [Check 6] PASS")

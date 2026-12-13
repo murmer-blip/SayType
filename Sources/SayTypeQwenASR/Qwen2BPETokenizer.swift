@@ -2,15 +2,12 @@ import Foundation
 
 public enum Qwen2TokenizerError: Error, LocalizedError {
     case invalidVocabFile(URL)
-    case invalidMergesFile(URL)
     case invalidRegex(String)
 
     public var errorDescription: String? {
         switch self {
         case .invalidVocabFile(let url):
             return "Failed to decode vocab.json at \(url.path)"
-        case .invalidMergesFile(let url):
-            return "Failed to decode merges.txt at \(url.path)"
         case .invalidRegex(let detail):
             return "Failed to compile Qwen2 pre-tokenization regex: \(detail)"
         }
@@ -68,6 +65,21 @@ public final class Qwen2BPETokenizer: Sendable {
         }
         return inverse
     }()
+
+    private static func decodeByteToken<S: StringProtocol>(
+        _ token: S,
+        using scalarToByte: [UInt32: UInt8]
+    ) -> [UInt8]? {
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(token.unicodeScalars.count)
+        for scalar in token.unicodeScalars {
+            guard let byte = scalarToByte[scalar.value] else {
+                return nil
+            }
+            bytes.append(byte)
+        }
+        return bytes
+    }
 
     private struct RawTokenizerConfig: Decodable {
         struct AddedToken: Decodable {
@@ -134,18 +146,7 @@ public final class Qwen2BPETokenizer: Sendable {
 
         let scalarToByte = Self.unicodeScalarToByte
         for (tokenString, id) in rawVocab where id >= 0 && id <= maxId {
-            var bytes: [UInt8] = []
-            bytes.reserveCapacity(tokenString.unicodeScalars.count)
-            var valid = true
-            for scalar in tokenString.unicodeScalars {
-                if let byte = scalarToByte[scalar.value] {
-                    bytes.append(byte)
-                } else {
-                    valid = false
-                    break
-                }
-            }
-            if valid {
+            if let bytes = Self.decodeByteToken(tokenString, using: scalarToByte) {
                 idToBytes[id] = bytes
                 bytesToId[bytes] = id
             }
@@ -175,30 +176,10 @@ public final class Qwen2BPETokenizer: Sendable {
             let rightSub = lineSub[lineSub.index(after: spaceIndex)...]
             guard !leftSub.isEmpty, !rightSub.isEmpty else { continue }
 
-            var leftBytes: [UInt8] = []
-            leftBytes.reserveCapacity(leftSub.unicodeScalars.count)
-            var ok = true
-            for scalar in leftSub.unicodeScalars {
-                if let b = scalarToByte[scalar.value] {
-                    leftBytes.append(b)
-                } else {
-                    ok = false
-                    break
-                }
+            guard let leftBytes = Self.decodeByteToken(leftSub, using: scalarToByte),
+                  let rightBytes = Self.decodeByteToken(rightSub, using: scalarToByte) else {
+                continue
             }
-            guard ok else { continue }
-
-            var rightBytes: [UInt8] = []
-            rightBytes.reserveCapacity(rightSub.unicodeScalars.count)
-            for scalar in rightSub.unicodeScalars {
-                if let b = scalarToByte[scalar.value] {
-                    rightBytes.append(b)
-                } else {
-                    ok = false
-                    break
-                }
-            }
-            guard ok else { continue }
 
             mergeRanks[BytePair(left: leftBytes, right: rightBytes)] = rank
             rank += 1
