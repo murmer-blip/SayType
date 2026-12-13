@@ -24,7 +24,9 @@ final class WalkthroughController {
     }
 
     #if SAYTYPE_MLX
-    var isShowingBilingualSetup: Bool { window?.isVisible == true && model.page == 2 }
+    var isShowingBilingualSetup: Bool {
+        window?.isVisible == true && window?.occlusionState.contains(.visible) == true && model.page == 2
+    }
     var onSelectMode: ((DictationMode) -> Void)? {
         get { model.selectMode }
         set { model.selectMode = newValue }

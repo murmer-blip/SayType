@@ -21,7 +21,7 @@ these notices do not grant or change the license of SayType itself.
      Copyright (c) 2013-2022 Niels Lohmann
      License: MIT License (see below)
    - metal-cpp (vendored)
-     Copyright (c) 2023 Apple Inc.
+     Copyright (c) 2020-2025 Apple Inc.
      License: Apache License 2.0 (see below)
    - PocketFFT (vendored)
      Copyright (C) 2010-2018 Max-Planck-Society
