@@ -6,13 +6,43 @@ and model weights. Each component remains subject to its own license below;
 these notices do not grant or change the license of SayType itself.
 
 --------------------------------------------------------------------------------
-1. mlx-swift (v0.33.1)
-   https://github.com/ml-explore/mlx-swift
-   License: MIT License
+1. mlx-swift (and vendored MLX components)
+   - mlx-swift — https://github.com/ml-explore/mlx-swift
+     Copyright (c) 2023 ml-explore / Apple Inc.
+     License: MIT License (see below)
+   - mlx & mlx-c (vendored) — https://github.com/ml-explore/mlx,
+     https://github.com/ml-explore/mlx-c
+     Copyright (c) 2023 Apple Inc. / ml-explore
+     License: MIT License (see below)
+   - gguf-tools (vendored)
+     Copyright (c) 2022 Georgi Gerganov
+     License: MIT License (see below)
+   - nlohmann/json (vendored)
+     Copyright (c) 2013-2022 Niels Lohmann
+     License: MIT License (see below)
+   - metal-cpp (vendored)
+     Copyright (c) 2023 Apple Inc.
+     License: Apache License 2.0 (see below)
+   - PocketFFT (vendored)
+     Copyright (C) 2010-2018 Max-Planck-Society
+     License: BSD 3-Clause License (see below)
 
-MIT License
+--------------------------------------------------------------------------------
+2. swift-numerics
+   https://github.com/apple/swift-numerics
+   Copyright (c) Apple Inc. and the Swift Numerics project authors
+   License: Apache License 2.0 with Swift.org Runtime Library Exception (see below)
 
-Copyright (c) 2023 ml-explore
+--------------------------------------------------------------------------------
+3. Qwen3-ASR-0.6B / mlx-community/Qwen3-ASR-0.6B-4bit
+   https://huggingface.co/Qwen/Qwen3-ASR-0.6B
+   https://huggingface.co/mlx-community/Qwen3-ASR-0.6B-4bit
+   Copyright (c) Alibaba Cloud / Qwen Team
+   (Optional on-demand model weights downloaded when enabling Bilingual mode)
+   License: Apache License 2.0 (see below)
+
+--------------------------------------------------------------------------------
+MIT License (Applies to mlx-swift, mlx, mlx-c, gguf-tools, and nlohmann/json)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -33,18 +63,36 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 --------------------------------------------------------------------------------
-2. swift-numerics (v1.1.1)
-   https://github.com/apple/swift-numerics
-   License: Apache License 2.0 with Runtime Library Exception (see below)
+BSD 3-Clause License (Applies to PocketFFT)
+
+Copyright (C) 2010-2018 Max-Planck-Society
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+* Redistributions in binary form must reproduce the above copyright notice, this
+  list of conditions and the following disclaimer in the documentation and/or
+  other materials provided with the distribution.
+* Neither the name of the copyright holder nor the names of its contributors may
+  be used to endorse or promote products derived from this software without
+  specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 --------------------------------------------------------------------------------
-3. Qwen3-ASR-0.6B / mlx-community/Qwen3-ASR-0.6B-4bit
-   https://huggingface.co/Qwen/Qwen3-ASR-0.6B
-   https://huggingface.co/mlx-community/Qwen3-ASR-0.6B-4bit
-   (Optional on-demand model weights downloaded when enabling Bilingual mode)
-   License: Apache License 2.0 (see below)
-
---------------------------------------------------------------------------------
+Apache License 2.0 (Applies to metal-cpp, swift-numerics, and Qwen3-ASR-0.6B)
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -249,7 +297,8 @@ SOFTWARE.
 
 
 
-## Runtime Library Exception to the Apache 2.0 License: ##
+--------------------------------------------------------------------------------
+Swift.org Runtime Library Exception (Applies to swift-numerics only)
 
 
     As an exception, if you use this Software to compile your source code and

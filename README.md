@@ -4,17 +4,17 @@ Tiny macOS menu-bar dictation app using Apple native on-device speech, with an o
 
 ## How SayType compares to Wispr Flow
 
-*Comparison as of December 2026.*
-
-| | SayType (v0.3.0) | Wispr Flow (Pro) |
+| | SayType (v0.3.0) | Wispr Flow |
 |---|---|---|
-| **Privacy & offline** | **100% on-device** — audio never leaves your Mac, works offline, no account | Cloud-processed — requires internet and sends audio/app context to servers |
+| **Privacy & offline** | **100% on-device** — audio never leaves your Mac, works offline (after one-time model download for Bilingual), no account | Cloud-processed — requires internet and sends audio/app context to servers (Privacy Mode available) |
 | **Price & limits** | **Free & unlimited** | Free tier capped at 2,000 words/week; Pro is \$15/month (\$144/year) |
-| **Stop-to-paste latency** | **~65–260 ms** local on Apple Silicon (M2 8 GB benchmark) | Cloud network + ASR + LLM round-trip |
-| **Mixed English + 中文** | **True mid-sentence switching** (both 1-word insertions and full clause switches) in Bilingual mode | Documents one language per dictation; handles familiar loanwords via cloud LLM, less reliable on mid-sentence switches |
+| **Stop-to-paste latency** | **~65 ms** (Apple streaming) / **~210–260 ms** (Bilingual, ~5 s clip on Apple M2 8 GB) | Cloud network + ASR + LLM round-trip |
+| **Mixed English + 中文** | **Mid-sentence switching** (1-word insertions and full clause switches) in Bilingual mode | Documents one language per dictation; handles familiar loanwords via cloud LLM, mid-sentence switching not guaranteed |
 | **AI rewriting & tone** | Verbatim dictation (keeps your words as spoken) | Removes filler words ("um"/"uh"), auto-edits self-corrections, adapts tone per app |
-| **Screen context** | Local `dictionary.json` hints | Reads active app/screen context automatically |
+| **Context & vocabulary** | Local `dictionary.json` hints | Uses active-app context (cloud) |
 | **Platforms & languages** | macOS 26+ (Bilingual mode: Apple Silicon, EN+ZH) | macOS, Windows, iOS, Android; 100+ languages |
+
+*Comparison as of December 2026 based on [Wispr Flow's public pricing and docs](https://wisprflow.ai). Not affiliated with Wispr; trademarks belong to their owners.*
 
 ## Download or update
 

@@ -6,7 +6,7 @@ import Foundation
 public enum CompactEmojiCatalog {
     private static let maximumWordWindow = 5
 
-    // ~275 curated everyday emojis: faces, gestures, hearts/symbols, work/dev, celebrations, food/drink, animals, nature/travel, activities, flags.
+    // ~325 curated everyday emojis: faces, gestures, hearts/symbols, work/dev, celebrations, food/drink, animals, nature/travel, activities, flags.
     private static let coreEntries: [(String, [String])] = [
         ("😊", ["smiley", "blush", "开心", "微笑", "笑脸"]), ("🙂", ["smiling", "smile", "slightly smiling"]),
         ("😀", ["grinning", "grin"]), ("😁", ["beaming", "happy"]), ("😆", ["laughing", "grinning squinting", "大笑"]),
@@ -18,18 +18,18 @@ public enum CompactEmojiCatalog {
         ("🤨", ["raised eyebrow", "skeptical"]), ("😐", ["neutral", "neutral face"]), ("😶", ["speechless", "no mouth"]),
         ("🤐", ["zipper mouth", "zipped"]), ("🙄", ["rolling eyes", "eye roll"]), ("😒", ["unamused"]),
         ("😏", ["smirk", "smirking"]), ("😌", ["relieved"]), ("😔", ["pensive"]), ("😞", ["disappointed"]),
-        ("😴", ["sleepy", "sleeping", "困"]), ("🥱", ["yawning", "yawn"]), ("😎", ["sunglasses", "cool", "墨镜"]),
+        ("😴", ["sleepy", "sleeping", "好困"]), ("🥱", ["yawning", "yawn"]), ("😎", ["sunglasses", "cool", "墨镜"]),
         ("🤓", ["nerd", "nerd face"]), ("😕", ["confused"]), ("😟", ["worried"]), ("🙁", ["frowning", "slightly frowning", "sad", "难过"]),
         ("😢", ["crying", "cry", "哭泣", "流泪"]), ("😭", ["sobbing", "loudly crying", "大哭"]), ("😱", ["scream", "screaming"]),
         ("😨", ["fearful", "scared"]), ("😰", ["anxious", "cold sweat"]), ("😲", ["shocked", "astonished", "surprised"]),
-        ("😳", ["flushed", "embarrassed"]), ("🥺", ["pleading", "puppy eyes"]), ("😬", ["grimacing", "awkward face"]),
+        ("😳", ["flushed", "embarrassed"]), ("🥺", ["pleading", "puppy eyes"]), ("😬", ["grimacing", "awkward", "awkward face"]),
         ("😩", ["weary"]), ("😫", ["tired", "exhausted"]), ("😤", ["huffing", "steam from nose"]),
         ("😠", ["angry", "mad", "生气"]), ("😡", ["rage", "furious"]), ("🤬", ["cursing", "swearing"]),
         ("🤯", ["exploding head", "mind blown"]), ("🥵", ["hot", "hot face"]), ("🥶", ["freezing", "cold", "cold face"]),
         ("🤢", ["nauseated", "sick"]), ("🤮", ["vomiting", "puking"]), ("🤧", ["sneezing", "sneeze"]),
-        ("🤒", ["thermometer", "fever"]), ("🤕", ["bandage", "hurt"]), ("😵", ["dizzy"]),
+        ("🤒", ["fever", "sick face"]), ("🤕", ["hurt", "injured"]), ("😵", ["dizzy"]),
         ("🥳", ["partying", "party face"]), ("🫠", ["melting", "melting face"]), ("🫡", ["salute", "saluting"]),
-        ("🤫", ["shushing", "shh"]), ("😅", ["sweat smile", "nervous", "awkward"]), ("🙃", ["upside down"]),
+        ("🤫", ["shushing", "shh"]), ("😅", ["sweat smile", "nervous"]), ("🙃", ["upside down"]),
         ("😇", ["angel", "halo"]), ("😈", ["devil", "smiling devil"]), ("🤠", ["cowboy"]), ("🥸", ["disguised"]),
         ("💀", ["skull", "dead"]), ("👻", ["ghost"]), ("🤖", ["robot"]), ("💩", ["poop"]), ("🤡", ["clown"]),
         ("👍", ["thumbs up", "thumb up", "点赞", "大拇指"]), ("👎", ["thumbs down", "thumb down"]),
@@ -37,7 +37,7 @@ public enum CompactEmojiCatalog {
         ("🙏", ["pray", "praying", "folded hands", "thank you", "祈祷", "拜托", "合十"]), ("👋", ["wave", "waving", "waving hand"]),
         ("👌", ["ok hand", "okay hand"]), ("✌️", ["peace", "victory", "peace sign"]), ("🤞", ["crossed fingers", "fingers crossed"]),
         ("🫶", ["heart hands"]), ("🤌", ["pinched fingers", "chefs kiss"]), ("🤙", ["call me", "shaka"]),
-        ("🤘", ["rock on"]), ("✋", ["raised hand", "stop hand"]), ("✍️", ["writing", "writing hand"]),
+        ("🤘", ["rock on"]), ("✋", ["stop hand"]), ("✍️", ["writing hand"]),
         ("👊", ["fist bump", "punch"]), ("✊", ["raised fist", "fist"]), ("🤝", ["handshake"]),
         ("💪", ["muscle", "flex", "bicep", "加油", "肌肉"]), ("👉", ["pointing right"]), ("👈", ["pointing left"]),
         ("☝️", ["pointing up"]), ("🤷", ["shrug", "shrugging"]), ("🤦", ["facepalm"]), ("🫂", ["people hugging"]),
@@ -61,7 +61,7 @@ public enum CompactEmojiCatalog {
         ("🎯", ["target", "bullseye"]), ("🎮", ["video game", "controller", "gaming"]), ("🎲", ["dice"]),
         ("🎵", ["music", "musical note"]), ("🎶", ["musical notes"]), ("🎸", ["guitar"]), ("🎹", ["piano"]),
         ("🎬", ["movie", "clapper board"]), ("⚽", ["soccer", "soccer ball"]), ("🏀", ["basketball"]),
-        ("🎾", ["tennis"]), ("🏈", ["football"]), ("🏋️", ["gym", "weightlifting"]), ("💊", ["pill", "medicine"]),
+        ("🎾", ["tennis"]), ("🏈", ["football", "american football"]), ("🏋️", ["gym", "weightlifting", "weight lifting"]), ("💊", ["pill", "medicine"]),
         ("🎤", ["microphone", "mic"]), ("🎧", ["headphones"]), ("📷", ["camera"]), ("📚", ["books", "book"]),
         ("🎉", ["party", "party popper", "tada", "庆祝", "派对", "撒花"]), ("🎊", ["confetti", "confetti ball"]),
         ("🎈", ["balloon"]), ("🎁", ["gift", "present"]), ("🏆", ["trophy"]), ("🥇", ["medal", "gold medal"]),
@@ -69,7 +69,7 @@ public enum CompactEmojiCatalog {
         ("🎆", ["fireworks"]), ("☕", ["coffee", "咖啡"]), ("🍵", ["tea", "green tea"]), ("🧋", ["bubble tea", "boba"]),
         ("🍺", ["beer"]), ("🍷", ["wine"]), ("🍸", ["cocktail"]), ("🥤", ["soda"]),
         ("🍕", ["pizza"]), ("🍔", ["burger", "hamburger"]), ("🍟", ["fries", "french fries"]), ("🌮", ["taco"]),
-        ("🍣", ["sushi"]), ("🍜", ["ramen", "noodles"]), ("🥟", ["dumpling"]), ("🍚", ["rice"]), ("🍲", ["hotpot", "stew", "火锅"]),
+        ("🍣", ["sushi"]), ("🍜", ["ramen", "noodles"]), ("🥟", ["dumpling"]), ("🍚", ["rice"]), ("🍲", ["hotpot", "hot pot", "stew", "火锅"]),
         ("🥩", ["steak"]), ("🍗", ["chicken leg"]), ("🥐", ["croissant"]), ("🍰", ["cake"]), ("🍪", ["cookie"]),
         ("🍦", ["ice cream"]), ("🍫", ["chocolate"]), ("🍩", ["donut", "doughnut"]),
         ("🍎", ["apple", "red apple"]), ("🍌", ["banana"]), ("🍓", ["strawberry"]), ("🍇", ["grapes"]),
@@ -79,12 +79,12 @@ public enum CompactEmojiCatalog {
         ("☁️", ["cloud"]), ("🌧️", ["rain", "rain cloud"]), ("🌈", ["rainbow"]), ("❄️", ["snowflake", "snow"]),
         ("🌍", ["earth", "globe", "world"]), ("🌳", ["tree"]), ("🌸", ["flower", "cherry blossom"]), ("🌹", ["rose"]),
         ("🌻", ["sunflower"]),
-        ("🐶", ["dog", "puppy", "狗"]), ("🐱", ["cat", "kitty", "猫"]), ("🐻", ["bear"]), ("🐼", ["panda", "熊猫"]),
+        ("🐶", ["dog", "puppy", "小狗", "狗狗"]), ("🐱", ["cat", "kitty", "小猫", "猫咪"]), ("🐻", ["bear"]), ("🐼", ["panda", "熊猫"]),
         ("🦊", ["fox"]), ("🦁", ["lion"]), ("🐯", ["tiger"]), ("🐵", ["monkey"]), ("🙈", ["see no evil"]),
         ("🙉", ["hear no evil"]), ("🙊", ["speak no evil"]), ("🐰", ["rabbit", "bunny"]), ("🐭", ["mouse"]),
         ("🐷", ["pig"]), ("🐮", ["cow"]), ("🐔", ["chicken"]), ("🐧", ["penguin"]), ("🐦", ["bird"]),
         ("🦅", ["eagle"]), ("🦆", ["duck"]), ("🦉", ["owl"]), ("🐸", ["frog"]), ("🐢", ["turtle"]),
-        ("🐍", ["snake"]), ("🐉", ["dragon", "龙"]), ("🦄", ["unicorn"]), ("🐝", ["bee"]), ("🦋", ["butterfly"]),
+        ("🐍", ["snake"]), ("🐉", ["dragon", "中国龙"]), ("🦄", ["unicorn"]), ("🐝", ["bee"]), ("🦋", ["butterfly"]),
         ("🐙", ["octopus"]), ("🐳", ["whale"]), ("🐬", ["dolphin"]), ("🦈", ["shark"]), ("🐟", ["fish"]),
         ("✈️", ["airplane", "plane"]), ("🚗", ["car"]), ("🚆", ["train"]), ("🚲", ["bike", "bicycle"]),
         ("⛵", ["sailboat", "boat"]), ("🏠", ["house", "home"]), ("🏢", ["office", "office building"]),
@@ -120,7 +120,13 @@ public enum CompactEmojiCatalog {
         var english: [String: String] = [:], chinese: [String: String] = [:], distinct: Set<String> = []
         func register(_ emoji: String, _ alias: String) {
             distinct.insert(emoji)
-            if alias.unicodeScalars.contains(where: isCJKScriptScalar) { chinese[alias] = emoji } else { english[alias] = emoji }
+            if alias.unicodeScalars.contains(where: isCJKScriptScalar) {
+                precondition(chinese[alias] == nil, "Duplicate Chinese emoji alias: \(alias)")
+                chinese[alias] = emoji
+            } else {
+                precondition(english[alias] == nil, "Duplicate English emoji alias: \(alias)")
+                english[alias] = emoji
+            }
         }
         for (emoji, aliases) in coreEntries + explicitFlagAliases { aliases.forEach { register(emoji, $0) } }
         for (emoji, aliases) in countryFlags {
@@ -188,7 +194,12 @@ public enum CompactEmojiCatalog {
     }
 
     private static func normalizeEnglishKey(_ text: String) -> String {
-        text.lowercased().replacingOccurrences(of: "-", with: " ").split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        text.lowercased()
+            .replacingOccurrences(of: "'", with: "")
+            .replacingOccurrences(of: "’", with: "")
+            .replacingOccurrences(of: "-", with: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
     }
 
     private static func isBoundary(_ char: Character) -> Bool {

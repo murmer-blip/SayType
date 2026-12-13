@@ -385,11 +385,17 @@ struct SayTypeCoreChecks {
         // Expanded everyday categories (faces, gestures, animals, food, activities, flags)
         expect(CompactEmojiCatalog.replaceEmojiCommands(in: "hugging emoji") == "🤗")
         expect(CompactEmojiCatalog.replaceEmojiCommands(in: "heart hands emoji") == "🫶")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "chef's kiss emoji") == "🤌")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "chef’s kiss emoji") == "🤌")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "awkward emoji") == "😬")
         expect(CompactEmojiCatalog.replaceEmojiCommands(in: "fox emoji") == "🦊")
         expect(CompactEmojiCatalog.replaceEmojiCommands(in: "whale emoji") == "🐳")
         expect(CompactEmojiCatalog.replaceEmojiCommands(in: "hotpot emoji") == "🍲")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "hot pot emoji") == "🍲")
         expect(CompactEmojiCatalog.replaceEmojiCommands(in: "money bag emoji") == "💰")
         expect(CompactEmojiCatalog.replaceEmojiCommands(in: "soccer emoji") == "⚽")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "american football emoji") == "🏈")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "weight lifting emoji") == "🏋️")
         expect(CompactEmojiCatalog.replaceEmojiCommands(in: "red flag emoji") == "🚩")
         expect(CompactEmojiCatalog.replaceEmojiCommands(in: "Argentina flag emoji") == "🇦🇷")
 
@@ -413,11 +419,16 @@ struct SayTypeCoreChecks {
         expect(CompactEmojiCatalog.replaceEmojiCommands(in: "爱心表情") == "❤️")
         expect(CompactEmojiCatalog.replaceEmojiCommands(in: "加油火焰表情") == "加油🔥")
         expect(CompactEmojiCatalog.replaceEmojiCommands(in: "火箭表情") == "🚀")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "小狗表情") == "🐶")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "中国龙表情") == "🐉")
 
-        // Prose & unknown phrases remain untouched
+        // Prose, compound CJK nouns & unknown phrases remain untouched
         expect(CompactEmojiCatalog.replaceEmojiCommands(in: "I like using emoji in messages.") == "I like using emoji in messages.")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "Stop writing emojis in commit messages.") == "Stop writing emojis in commit messages.")
         expect(CompactEmojiCatalog.replaceEmojiCommands(in: "Send us emoji.") == "Send us emoji.")
         expect(CompactEmojiCatalog.replaceEmojiCommands(in: "We should emojify this.") == "We should emojify this.")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "热狗表情") == "热狗表情")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "恐龙表情") == "恐龙表情")
     }
 
     private static func checkSpokenCommandFormatter() {
