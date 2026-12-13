@@ -24,6 +24,7 @@ enum SpeechAssetPrewarmer {
             }
         }
 
+        var seenLocaleIdentifiers = Set<String>()
         for preference in orderedPreferences {
             guard !Task.isCancelled else {
                 AppLog.write("speech asset prewarm cancelled before preference=\(preference.displayName)")
@@ -32,6 +33,10 @@ enum SpeechAssetPrewarmer {
 
             guard let locale = await SpeechLocaleResolver.supportedLocale(for: preference) else {
                 AppLog.write("speech asset prewarm skipped unsupported preference=\(preference.displayName)")
+                continue
+            }
+
+            guard seenLocaleIdentifiers.insert(locale.identifier).inserted else {
                 continue
             }
 
@@ -65,8 +70,18 @@ enum SpeechAssetPrewarmer {
             )
 
             do {
-                try await analyzer.prepareToAnalyze(in: format)
+                try await withTaskCancellationHandler {
+                    try await analyzer.prepareToAnalyze(in: format)
+                } onCancel: {
+                    Task {
+                        await analyzer.cancelAndFinishNow()
+                    }
+                }
                 await analyzer.cancelAndFinishNow()
+                if Task.isCancelled {
+                    AppLog.write("speech asset prewarm cancelled during prepare locale=\(locale.identifier)")
+                    break
+                }
                 let elapsedMs = elapsedMilliseconds(since: startTime)
                 AppLog.write("speech asset prewarm prepared locale=\(locale.identifier) elapsedMs=\(elapsedMs)")
             } catch is CancellationError {
@@ -75,6 +90,10 @@ enum SpeechAssetPrewarmer {
                 break
             } catch {
                 await analyzer.cancelAndFinishNow()
+                if Task.isCancelled {
+                    AppLog.write("speech asset prewarm cancelled during prepare locale=\(locale.identifier)")
+                    break
+                }
                 AppLog.write("speech asset prewarm prepare failed locale=\(locale.identifier): \(error.localizedDescription)")
                 continue
             }
@@ -96,7 +115,11 @@ enum SpeechAssetPrewarmer {
                     AppLog.write("speech asset prewarm no request locale=\(locale.identifier)")
                     return false
                 }
-                try await request.downloadAndInstall()
+                try await withTaskCancellationHandler {
+                    try await request.downloadAndInstall()
+                } onCancel: {
+                    request.progress.cancel()
+                }
                 AppLog.write("speech asset prewarm installed locale=\(locale.identifier)")
                 return true
             case .unsupported:

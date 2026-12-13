@@ -18,14 +18,12 @@ final class Qwen3ModelDownloader {
     private let fileManager: FileManager
 
     private var downloadTask: Task<Void, Never>?
+    private var teardownTask: Task<Void, Never>?
     private var activeGeneration: UInt64 = 0
+    private var teardownGeneration: UInt64 = 0
 
     private(set) var state: DownloadState = .idle {
-        didSet {
-            if state != oldValue {
-                onStateChange?(state)
-            }
-        }
+        didSet { if state != oldValue { onStateChange?(state) } }
     }
 
     var onStateChange: ((DownloadState) -> Void)?
@@ -42,27 +40,23 @@ final class Qwen3ModelDownloader {
         Qwen3ModelManifest.isModelInstalled(at: modelDirectory, fileManager: fileManager)
     }
 
-    init(
-        modelsDirectory: URL? = nil,
-        defaults: UserDefaults = .standard,
-        fileManager: FileManager = .default
-    ) {
+    init(modelsDirectory: URL? = nil, defaults: UserDefaults = .standard, fileManager: FileManager = .default) {
         self.modelsDirectory = modelsDirectory ?? Qwen3ModelManifest.defaultModelsDirectory(fileManager: fileManager)
         self.defaults = defaults
         self.fileManager = fileManager
     }
 
-    func startDownload(onCompleted: @escaping () -> Void) {
-        if case .downloading = state {
-            return
-        }
+    isolated deinit {
+        downloadTask?.cancel()
+    }
 
+    func startDownload(onCompleted: @escaping () -> Void) {
+        if case .downloading = state { return }
         if isModelInstalled {
             state = .idle
             onCompleted()
             return
         }
-
         guard hasSufficientDiskSpace() else {
             let message = Qwen3DownloaderError.insufficientDiskSpace.localizedDescription
             AppLog.write("qwen3 download blocked: \(message)")
@@ -72,40 +66,30 @@ final class Qwen3ModelDownloader {
 
         activeGeneration &+= 1
         let generation = activeGeneration
-        let stagingDir = stagingDirectory
-        let modelDir = modelDirectory
-        let modelsDir = modelsDirectory
-        let files = Qwen3ModelManifest.files
-        let downloadSpecs: [(spec: Qwen3ModelFileSpec, url: URL)] = files.map { spec in
-            (spec: spec, url: Qwen3ModelManifest.downloadURL(for: spec, in: defaults))
-        }
+        let baseURL = Qwen3ModelManifest.baseURL(in: defaults)
+        let (modelsDir, stagingDir, modelDir) = (modelsDirectory, stagingDirectory, modelDirectory)
+        let (pendingTeardown, previousDownload) = (teardownTask, downloadTask)
 
-        let initialFraction = Self.existingStagedFraction(in: stagingDir, files: files)
+        let initialFraction = pendingTeardown == nil
+            ? StagedProgressTracker.stagedFraction(in: stagingDir, fileManager: fileManager)
+            : 0
         state = .downloading(fraction: initialFraction)
-        AppLog.write("qwen3 download started baseURL=\(Qwen3ModelManifest.baseURL(in: defaults).absoluteString)")
+        AppLog.write("qwen3 download started baseURL=\(baseURL.absoluteString)")
 
         let reportProgress: @Sendable (Double) -> Void = { [weak self] fraction in
             Task { @MainActor [weak self] in
-                guard let self, self.activeGeneration == generation else { return }
-                if case .downloading = self.state {
-                    self.state = .downloading(fraction: fraction)
-                }
+                guard let self, self.activeGeneration == generation, case .downloading = self.state else { return }
+                self.state = .downloading(fraction: fraction)
             }
         }
 
         downloadTask = Task { [weak self] in
             do {
-                try await Self.performDownloadPipeline(
-                    specs: downloadSpecs,
-                    modelsDirectory: modelsDir,
-                    stagingDirectory: stagingDir,
-                    modelDirectory: modelDir,
-                    onProgress: reportProgress
-                )
-
-                guard let self, self.activeGeneration == generation, !Task.isCancelled else {
-                    return
-                }
+                await pendingTeardown?.value
+                await previousDownload?.value
+                try Task.checkCancellation()
+                try await Self.runPipeline(baseURL: baseURL, modelsDirectory: modelsDir, onProgress: reportProgress)
+                guard let self, self.activeGeneration == generation, !Task.isCancelled else { return }
                 self.downloadTask = nil
                 self.state = .idle
                 AppLog.write("qwen3 download completed directory=\(modelDir.path)")
@@ -117,30 +101,40 @@ final class Qwen3ModelDownloader {
             } catch {
                 guard let self, self.activeGeneration == generation else { return }
                 self.downloadTask = nil
-                let message = Self.userFacingMessage(for: error)
-                AppLog.write("qwen3 download failed: \(message)")
-                self.state = .failed(message: message)
+                AppLog.write("qwen3 download failed: \(error.localizedDescription)")
+                self.state = .failed(message: error.localizedDescription)
             }
         }
     }
 
     func cancelDownload() {
         activeGeneration &+= 1
-        downloadTask?.cancel()
+        let (previousDownload, previousTeardown, stagingDir) = (downloadTask, teardownTask, stagingDirectory)
         downloadTask = nil
+        previousDownload?.cancel()
+        state = .idle
 
-        if fileManager.fileExists(atPath: stagingDirectory.path) {
-            try? fileManager.removeItem(at: stagingDirectory)
+        let cleanupStaging: (FileManager) -> Void = { fm in
+            if fm.fileExists(atPath: stagingDir.path) { try? fm.removeItem(at: stagingDir) }
+            AppLog.write("qwen3 download cancelled and staging directory removed")
+        }
+        guard previousDownload != nil || previousTeardown != nil else {
+            cleanupStaging(fileManager)
+            return
         }
 
-        state = .idle
-        AppLog.write("qwen3 download cancelled and staging directory removed")
+        teardownGeneration &+= 1
+        let gen = teardownGeneration
+        teardownTask = Task { [weak self] in
+            await previousTeardown?.value
+            await previousDownload?.value
+            cleanupStaging(self?.fileManager ?? .default)
+            if let self, self.teardownGeneration == gen { self.teardownTask = nil }
+        }
     }
 
     func removeInstalledModel() throws {
-        guard fileManager.fileExists(atPath: modelDirectory.path) else {
-            return
-        }
+        guard fileManager.fileExists(atPath: modelDirectory.path) else { return }
         try fileManager.removeItem(at: modelDirectory)
         AppLog.write("qwen3 installed model removed directory=\(modelDirectory.path)")
     }
@@ -151,172 +145,105 @@ final class Qwen3ModelDownloader {
         fileManager: FileManager = .default
     ) {
         let root = modelsDirectory ?? Qwen3ModelManifest.defaultModelsDirectory(fileManager: fileManager)
-        guard let entries = try? fileManager.contentsOfDirectory(
-            at: root,
-            includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
-            options: []
-        ) else {
-            return
-        }
-
+        guard let entries = try? fileManager.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
         let cutoff = Date().addingTimeInterval(-maxAge)
         for entry in entries where entry.lastPathComponent.hasSuffix(".downloading") {
-            let latestModDate = mostRecentModificationDate(in: entry, fileManager: fileManager)
-            if let latestModDate, latestModDate < cutoff {
-                do {
-                    try fileManager.removeItem(at: entry)
-                    AppLog.write("qwen3 swept stale staging directory=\(entry.lastPathComponent)")
-                } catch {
-                    AppLog.write("qwen3 failed sweeping staging directory=\(entry.lastPathComponent): \(error.localizedDescription)")
-                }
+            let children = (try? fileManager.contentsOfDirectory(at: entry, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+            let latestModDate = ([entry] + children)
+                .compactMap { (try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate }
+                .max()
+            guard let latestModDate, latestModDate < cutoff else { continue }
+            do {
+                try fileManager.removeItem(at: entry)
+                AppLog.write("qwen3 swept stale staging directory=\(entry.lastPathComponent)")
+            } catch {
+                AppLog.write("qwen3 failed sweeping staging directory=\(entry.lastPathComponent): \(error.localizedDescription)")
             }
         }
     }
 
     private func hasSufficientDiskSpace() -> Bool {
-        let probeURL = existingAncestor(of: modelsDirectory)
-        guard let values = try? probeURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
-              let available = values.volumeAvailableCapacityForImportantUsage else {
-            return true
-        }
-        return available >= Qwen3ModelManifest.minimumFreeDiskBytes
-    }
-
-    private func existingAncestor(of url: URL) -> URL {
-        var candidate = url
+        var candidate = modelsDirectory
         while !fileManager.fileExists(atPath: candidate.path) {
             let parent = candidate.deletingLastPathComponent()
             if parent.path == candidate.path {
-                return fileManager.homeDirectoryForCurrentUser
+                candidate = fileManager.homeDirectoryForCurrentUser
+                break
             }
             candidate = parent
         }
-        return candidate
+        guard let available = (try? candidate.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+            .volumeAvailableCapacityForImportantUsage else { return true }
+        return available >= Qwen3ModelManifest.minimumFreeDiskBytes
     }
 
-    private static func mostRecentModificationDate(in directory: URL, fileManager: FileManager) -> Date? {
-        var latest = (try? directory.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-        if let children = try? fileManager.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: []
-        ) {
-            for child in children {
-                if let childDate = (try? child.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate {
-                    if let currentLatest = latest {
-                        if childDate > currentLatest {
-                            latest = childDate
-                        }
-                    } else {
-                        latest = childDate
-                    }
-                }
-            }
-        }
-        return latest
-    }
-
-    private static func existingStagedFraction(in stagingDir: URL, files: [Qwen3ModelFileSpec]) -> Double {
-        let fileManager = FileManager.default
-        var bytes: Int64 = 0
-        for spec in files {
-            let finalURL = stagingDir.appendingPathComponent(spec.filename, isDirectory: false)
-            if let size = regularFileSize(at: finalURL, fileManager: fileManager), size == spec.expectedBytes {
-                bytes += size
-                continue
-            }
-            let partURL = stagingDir.appendingPathComponent("\(spec.filename).part", isDirectory: false)
-            if let size = regularFileSize(at: partURL, fileManager: fileManager), size <= spec.expectedBytes {
-                bytes += size
-            }
-        }
-        guard Qwen3ModelManifest.totalBytes > 0 else { return 0 }
-        return min(1.0, max(0.0, Double(bytes) / Double(Qwen3ModelManifest.totalBytes)))
-    }
-
-    private nonisolated static func regularFileSize(at url: URL, fileManager: FileManager) -> Int64? {
-        guard let attributes = try? fileManager.attributesOfItem(atPath: url.path),
-              let type = attributes[.type] as? FileAttributeType,
-              type == .typeRegular,
-              let size = attributes[.size] as? NSNumber else {
-            return nil
-        }
-        return size.int64Value
-    }
-
-    private nonisolated static func performDownloadPipeline(
-        specs: [(spec: Qwen3ModelFileSpec, url: URL)],
+    private nonisolated static func runPipeline(
+        baseURL: URL,
         modelsDirectory: URL,
-        stagingDirectory: URL,
-        modelDirectory: URL,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws {
-        let fileManager = FileManager.default
-        try fileManager.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
+        try Task.checkCancellation()
+        let fm = FileManager.default
+        let stagingDirectory = modelsDirectory.appendingPathComponent(Qwen3ModelManifest.stagingDirectoryName, isDirectory: true)
+        let modelDirectory = modelsDirectory.appendingPathComponent(Qwen3ModelManifest.modelDirectoryName, isDirectory: true)
+        try fm.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
 
-        var completedBytesBeforeCurrent: Int64 = 0
-        let totalBytes = Qwen3ModelManifest.totalBytes
-        let progressLimiter = ProgressThrottle(onProgress: onProgress)
+        let progress = StagedProgressTracker(stagingDirectory: stagingDirectory, fileManager: fm, onProgress: onProgress)
 
-        for entry in specs {
+        for spec in Qwen3ModelManifest.files {
             try Task.checkCancellation()
-            let spec = entry.spec
-            let finalStagedURL = stagingDirectory.appendingPathComponent(spec.filename, isDirectory: false)
+            let finalURL = stagingDirectory.appendingPathComponent(spec.filename, isDirectory: false)
             let partURL = stagingDirectory.appendingPathComponent("\(spec.filename).part", isDirectory: false)
 
-            if let existingFinalSize = regularFileSize(at: finalStagedURL, fileManager: fileManager) {
-                if existingFinalSize == spec.expectedBytes {
-                    completedBytesBeforeCurrent += spec.expectedBytes
-                    progressLimiter.report(
-                        fraction: Double(completedBytesBeforeCurrent) / Double(totalBytes),
-                        force: true
-                    )
+            if let existingFinal = regularFileSize(at: finalURL, fileManager: fm) {
+                if existingFinal == spec.expectedBytes {
+                    if !Task.isCancelled, fm.fileExists(atPath: partURL.path) { try? fm.removeItem(at: partURL) }
+                    progress.update(filename: spec.filename, bytes: spec.expectedBytes)
                     continue
-                } else {
-                    try? fileManager.removeItem(at: finalStagedURL)
+                } else if !Task.isCancelled {
+                    try? fm.removeItem(at: finalURL)
                 }
             }
 
-            if let existingPartSize = regularFileSize(at: partURL, fileManager: fileManager) {
-                if existingPartSize == spec.expectedBytes {
-                    try fileManager.moveItem(at: partURL, to: finalStagedURL)
-                    completedBytesBeforeCurrent += spec.expectedBytes
-                    progressLimiter.report(
-                        fraction: Double(completedBytesBeforeCurrent) / Double(totalBytes),
-                        force: true
-                    )
+            if let existingPart = regularFileSize(at: partURL, fileManager: fm) {
+                if existingPart == spec.expectedBytes {
+                    try fm.moveItem(at: partURL, to: finalURL)
+                    progress.update(filename: spec.filename, bytes: spec.expectedBytes)
                     continue
-                } else if existingPartSize > spec.expectedBytes {
-                    try? fileManager.removeItem(at: partURL)
+                } else if existingPart > spec.expectedBytes, !Task.isCancelled {
+                    try? fm.removeItem(at: partURL)
                 }
             }
 
-            try await downloadSingleFile(
-                spec: spec,
-                url: entry.url,
-                partURL: partURL,
-                finalStagedURL: finalStagedURL,
-                completedBytesBeforeCurrent: completedBytesBeforeCurrent,
-                totalBytes: totalBytes,
-                progressLimiter: progressLimiter
-            )
+            let url = baseURL.appendingPathComponent(spec.filename, isDirectory: false)
+            let initialOffset = regularFileSize(at: partURL, fileManager: fm) ?? 0
+            do {
+                try await SingleFileDownloadController(spec: spec, partURL: partURL, resumeOffset: initialOffset, progress: progress).run(url: url)
+            } catch Qwen3DownloaderError.httpStatus(code: 416, filename: _) where initialOffset > 0 {
+                try Task.checkCancellation()
+                try? fm.removeItem(at: partURL)
+                progress.update(filename: spec.filename, bytes: 0, force: true)
+                try await SingleFileDownloadController(spec: spec, partURL: partURL, resumeOffset: 0, progress: progress).run(url: url)
+            }
 
-            completedBytesBeforeCurrent += spec.expectedBytes
-            progressLimiter.report(
-                fraction: Double(completedBytesBeforeCurrent) / Double(totalBytes),
-                force: true
-            )
+            try Task.checkCancellation()
+            let finalSize = regularFileSize(at: partURL, fileManager: fm) ?? 0
+            guard finalSize == spec.expectedBytes else {
+                if finalSize > spec.expectedBytes, !Task.isCancelled { try? fm.removeItem(at: partURL) }
+                throw Qwen3DownloaderError.incompleteTransfer(filename: spec.filename, received: finalSize, expected: spec.expectedBytes)
+            }
+
+            if fm.fileExists(atPath: finalURL.path) { try fm.removeItem(at: finalURL) }
+            try fm.moveItem(at: partURL, to: finalURL)
+            progress.update(filename: spec.filename, bytes: spec.expectedBytes, force: true)
         }
 
-        try Task.checkCancellation()
-
-        // Verify exact byte size AND streaming SHA256 for all 5 files before finalizing.
-        for entry in specs {
+        // Verify exact byte size AND streaming SHA256 for all files before finalizing.
+        for spec in Qwen3ModelManifest.files {
             try Task.checkCancellation()
-            let spec = entry.spec
             let stagedURL = stagingDirectory.appendingPathComponent(spec.filename, isDirectory: false)
-            guard verifyFile(at: stagedURL, expectedBytes: spec.expectedBytes, expectedSHA256: spec.sha256) else {
-                try? fileManager.removeItem(at: stagedURL)
+            guard try verifyFile(at: stagedURL, expectedBytes: spec.expectedBytes, expectedSHA256: spec.sha256) else {
+                if !Task.isCancelled { try? fm.removeItem(at: stagedURL) }
                 throw Qwen3DownloaderError.integrityMismatch(filename: spec.filename)
             }
         }
@@ -324,180 +251,96 @@ final class Qwen3ModelDownloader {
         try Task.checkCancellation()
 
         // Atomically promote staging directory into final model directory.
-        try fileManager.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
-        if fileManager.fileExists(atPath: modelDirectory.path) {
-            _ = try fileManager.replaceItemAt(modelDirectory, withItemAt: stagingDirectory)
+        try fm.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
+        if fm.fileExists(atPath: modelDirectory.path) {
+            _ = try fm.replaceItemAt(modelDirectory, withItemAt: stagingDirectory)
         } else {
-            try fileManager.moveItem(at: stagingDirectory, to: modelDirectory)
+            try fm.moveItem(at: stagingDirectory, to: modelDirectory)
         }
     }
 
-    private nonisolated static func downloadSingleFile(
-        spec: Qwen3ModelFileSpec,
-        url: URL,
-        partURL: URL,
-        finalStagedURL: URL,
-        completedBytesBeforeCurrent: Int64,
-        totalBytes: Int64,
-        progressLimiter: ProgressThrottle
-    ) async throws {
-        let fileManager = FileManager.default
-        let initialOffset = regularFileSize(at: partURL, fileManager: fileManager) ?? 0
-
-        do {
-            try await streamFile(
-                spec: spec,
-                url: url,
-                partURL: partURL,
-                resumeOffset: initialOffset,
-                completedBytesBeforeCurrent: completedBytesBeforeCurrent,
-                totalBytes: totalBytes,
-                progressLimiter: progressLimiter
-            )
-        } catch Qwen3DownloaderError.httpStatus(code: 416, filename: _) where initialOffset > 0 {
-            try? fileManager.removeItem(at: partURL)
-            try await streamFile(
-                spec: spec,
-                url: url,
-                partURL: partURL,
-                resumeOffset: 0,
-                completedBytesBeforeCurrent: completedBytesBeforeCurrent,
-                totalBytes: totalBytes,
-                progressLimiter: progressLimiter
-            )
-        }
-
-        let finalSize = regularFileSize(at: partURL, fileManager: fileManager) ?? 0
-        guard finalSize == spec.expectedBytes else {
-            if finalSize > spec.expectedBytes {
-                try? fileManager.removeItem(at: partURL)
-            }
-            throw Qwen3DownloaderError.incompleteTransfer(
-                filename: spec.filename,
-                received: finalSize,
-                expected: spec.expectedBytes
-            )
-        }
-
-        if fileManager.fileExists(atPath: finalStagedURL.path) {
-            try fileManager.removeItem(at: finalStagedURL)
-        }
-        try fileManager.moveItem(at: partURL, to: finalStagedURL)
-    }
-
-    private nonisolated static func streamFile(
-        spec: Qwen3ModelFileSpec,
-        url: URL,
-        partURL: URL,
-        resumeOffset: Int64,
-        completedBytesBeforeCurrent: Int64,
-        totalBytes: Int64,
-        progressLimiter: ProgressThrottle
-    ) async throws {
-        var request = URLRequest(url: url)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        if resumeOffset > 0 {
-            request.setValue("bytes=\(resumeOffset)-", forHTTPHeaderField: "Range")
-        }
-
-        let controller = SingleFileDownloadController(
-            spec: spec,
-            partURL: partURL,
-            requestedResumeOffset: resumeOffset,
-            completedBytesBeforeCurrent: completedBytesBeforeCurrent,
-            totalBytes: totalBytes,
-            progressLimiter: progressLimiter
-        )
-
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                controller.start(request: request, continuation: continuation)
-            }
-        } onCancel: {
-            controller.cancel()
-        }
-    }
-
-    private nonisolated static func verifyFile(
-        at url: URL,
-        expectedBytes: Int64,
-        expectedSHA256: String
-    ) -> Bool {
-        guard let size = regularFileSize(at: url, fileManager: .default),
-              size == expectedBytes,
-              let handle = try? FileHandle(forReadingFrom: url) else {
-            return false
-        }
+    private nonisolated static func verifyFile(at url: URL, expectedBytes: Int64, expectedSHA256: String) throws -> Bool {
+        try Task.checkCancellation()
+        guard let size = regularFileSize(at: url, fileManager: .default), size == expectedBytes,
+              let handle = try? FileHandle(forReadingFrom: url) else { return false }
         defer { try? handle.close() }
 
         var hasher = SHA256()
         var totalRead: Int64 = 0
         while true {
-            guard let chunk = try? handle.read(upToCount: verificationChunkSize) else {
-                return false
-            }
-            if chunk.isEmpty {
-                break
-            }
+            try Task.checkCancellation()
+            guard let chunk = try? handle.read(upToCount: verificationChunkSize) else { return false }
+            if chunk.isEmpty { break }
             hasher.update(data: chunk)
             totalRead += Int64(chunk.count)
         }
-
-        guard totalRead == expectedBytes else {
-            return false
-        }
-
-        let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        return digest == expectedSHA256.lowercased()
-    }
-
-    private nonisolated static func userFacingMessage(for error: Error) -> String {
-        if let localized = error as? LocalizedError, let description = localized.errorDescription {
-            return description
-        }
-        return error.localizedDescription
+        guard totalRead == expectedBytes else { return false }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined() == expectedSHA256.lowercased()
     }
 }
 
-private final class ProgressThrottle: @unchecked Sendable {
+private func regularFileSize(at url: URL, fileManager: FileManager) -> Int64? {
+    guard let attrs = try? fileManager.attributesOfItem(atPath: url.path),
+          (attrs[.type] as? FileAttributeType) == .typeRegular,
+          let size = attrs[.size] as? NSNumber else { return nil }
+    return size.int64Value
+}
+
+private final class StagedProgressTracker: @unchecked Sendable {
     private let lock = NSLock()
     private let onProgress: @Sendable (Double) -> Void
+    private var bytesByFile: [String: Int64]
     private var lastReportedTime = ContinuousClock.now - .seconds(1)
     private var lastReportedFraction: Double = -1
 
-    init(onProgress: @escaping @Sendable (Double) -> Void) {
+    init(stagingDirectory: URL, fileManager: FileManager, onProgress: @escaping @Sendable (Double) -> Void) {
+        self.bytesByFile = Self.scanStagedBytes(in: stagingDirectory, fileManager: fileManager)
         self.onProgress = onProgress
     }
 
-    func report(fraction rawFraction: Double, force: Bool = false) {
-        let clamped = min(1.0, max(0.0, rawFraction))
-        let now = ContinuousClock.now
+    static func stagedFraction(in stagingDir: URL, fileManager: FileManager) -> Double {
+        guard Qwen3ModelManifest.totalBytes > 0 else { return 0 }
+        let completed = scanStagedBytes(in: stagingDir, fileManager: fileManager).values.reduce(Int64(0), +)
+        return min(1.0, max(0.0, Double(completed) / Double(Qwen3ModelManifest.totalBytes)))
+    }
 
-        lock.lock()
-        let elapsed = lastReportedTime.duration(to: now)
-        let shouldEmit = force
-            || lastReportedFraction < 0
-            || abs(clamped - lastReportedFraction) >= 0.005
-            || elapsed >= .milliseconds(50)
-        if shouldEmit {
+    private static func scanStagedBytes(in stagingDir: URL, fileManager: FileManager) -> [String: Int64] {
+        Dictionary(uniqueKeysWithValues: Qwen3ModelManifest.files.map { spec in
+            let finalURL = stagingDir.appendingPathComponent(spec.filename, isDirectory: false)
+            if let size = regularFileSize(at: finalURL, fileManager: fileManager), size == spec.expectedBytes {
+                return (spec.filename, size)
+            }
+            let partURL = stagingDir.appendingPathComponent("\(spec.filename).part", isDirectory: false)
+            if let size = regularFileSize(at: partURL, fileManager: fileManager), size <= spec.expectedBytes {
+                return (spec.filename, size)
+            }
+            return (spec.filename, 0)
+        })
+    }
+
+    func update(filename: String, bytes: Int64, force: Bool = false) {
+        guard Qwen3ModelManifest.totalBytes > 0 else { return }
+        let now = ContinuousClock.now
+        let emitted: Double? = lock.withLock {
+            bytesByFile[filename] = max(0, bytes)
+            let completed = bytesByFile.values.reduce(Int64(0), +)
+            let clamped = min(1.0, max(0.0, Double(completed) / Double(Qwen3ModelManifest.totalBytes)))
+            guard force || lastReportedFraction < 0
+                || abs(clamped - lastReportedFraction) >= 0.005
+                || lastReportedTime.duration(to: now) >= .milliseconds(50) else { return nil }
             lastReportedTime = now
             lastReportedFraction = clamped
+            return clamped
         }
-        lock.unlock()
-
-        if shouldEmit {
-            onProgress(clamped)
-        }
+        if let emitted { onProgress(emitted) }
     }
 }
 
 private final class SingleFileDownloadController: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let spec: Qwen3ModelFileSpec
     private let partURL: URL
-    private let requestedResumeOffset: Int64
-    private let completedBytesBeforeCurrent: Int64
-    private let totalBytes: Int64
-    private let progressLimiter: ProgressThrottle
+    private let resumeOffset: Int64
+    private let progress: StagedProgressTracker
 
     private let lock = NSLock()
     private var isCancelled = false
@@ -508,60 +351,55 @@ private final class SingleFileDownloadController: NSObject, URLSessionDataDelega
 
     // Accessed exclusively on the serial delegateQueue.
     private var fileHandle: FileHandle?
-    private var receivedBytesForFile: Int64 = 0
+    private var receivedBytes: Int64 = 0
 
-    init(
-        spec: Qwen3ModelFileSpec,
-        partURL: URL,
-        requestedResumeOffset: Int64,
-        completedBytesBeforeCurrent: Int64,
-        totalBytes: Int64,
-        progressLimiter: ProgressThrottle
-    ) {
+    private var cancelled: Bool { lock.withLock { isCancelled } }
+
+    init(spec: Qwen3ModelFileSpec, partURL: URL, resumeOffset: Int64, progress: StagedProgressTracker) {
         self.spec = spec
         self.partURL = partURL
-        self.requestedResumeOffset = requestedResumeOffset
-        self.completedBytesBeforeCurrent = completedBytesBeforeCurrent
-        self.totalBytes = totalBytes
-        self.progressLimiter = progressLimiter
+        self.resumeOffset = resumeOffset
+        self.progress = progress
     }
 
-    func start(request: URLRequest, continuation: CheckedContinuation<Void, Error>) {
-        lock.lock()
-        if isCancelled {
-            lock.unlock()
-            continuation.resume(throwing: CancellationError())
-            return
+    func run(url: URL) async throws {
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if resumeOffset > 0 { request.setValue("bytes=\(resumeOffset)-", forHTTPHeaderField: "Range") }
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let alreadyCancelled: Bool = lock.withLock {
+                    if isCancelled { return true }
+                    self.continuation = continuation
+
+                    let config = URLSessionConfiguration.ephemeral
+                    config.waitsForConnectivity = false
+                    config.timeoutIntervalForRequest = 60
+                    config.timeoutIntervalForResource = 3600
+
+                    let queue = OperationQueue()
+                    queue.name = "com.saytype.qwen3.download"
+                    queue.maxConcurrentOperationCount = 1
+
+                    let session = URLSession(configuration: config, delegate: self, delegateQueue: queue)
+                    let dataTask = session.dataTask(with: request)
+                    self.session = session
+                    self.task = dataTask
+                    dataTask.resume()
+                    return false
+                }
+                if alreadyCancelled { continuation.resume(throwing: CancellationError()) }
+            }
+        } onCancel: {
+            let (activeSession, activeTask) = lock.withLock { () -> (URLSession?, URLSessionDataTask?) in
+                isCancelled = true
+                return (session, task)
+            }
+            activeTask?.cancel()
+            activeSession?.invalidateAndCancel()
         }
-
-        self.continuation = continuation
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.waitsForConnectivity = false
-        configuration.timeoutIntervalForRequest = 60
-        configuration.timeoutIntervalForResource = 3600
-
-        let queue = OperationQueue()
-        queue.name = "com.saytype.qwen3.download"
-        queue.maxConcurrentOperationCount = 1
-
-        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
-        let dataTask = session.dataTask(with: request)
-        self.session = session
-        self.task = dataTask
-        lock.unlock()
-
-        dataTask.resume()
-    }
-
-    func cancel() {
-        lock.lock()
-        isCancelled = true
-        let activeSession = session
-        let activeTask = task
-        lock.unlock()
-
-        activeTask?.cancel()
-        activeSession?.invalidateAndCancel()
     }
 
     func urlSession(
@@ -570,161 +408,121 @@ private final class SingleFileDownloadController: NSObject, URLSessionDataDelega
         didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
-        if checkCancelled() {
+        guard !cancelled else { completionHandler(.cancel); return }
+        guard let http = response as? HTTPURLResponse else {
+            recordFailure(Qwen3DownloaderError.invalidHTTPResponse(filename: spec.filename))
             completionHandler(.cancel)
             return
         }
 
-        guard let httpResponse = response as? HTTPURLResponse else {
-            failAndCancel(
-                Qwen3DownloaderError.invalidHTTPResponse(filename: spec.filename),
-                completionHandler: completionHandler
-            )
-            return
-        }
-
         do {
-            if requestedResumeOffset > 0 && httpResponse.statusCode == 206 {
-                guard Self.matchesExpectedRangeStart(httpResponse, offset: requestedResumeOffset) else {
-                    try? FileManager.default.removeItem(at: partURL)
-                    failAndCancel(
-                        Qwen3DownloaderError.invalidHTTPResponse(filename: spec.filename),
-                        completionHandler: completionHandler
-                    )
+            switch (http.statusCode, resumeOffset > 0) {
+            case (206, true):
+                let rangeHeader = http.value(forHTTPHeaderField: "Content-Range")?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                guard let rangeHeader, rangeHeader.hasPrefix("bytes \(resumeOffset)-") else {
+                    if !cancelled { try? FileManager.default.removeItem(at: partURL) }
+                    recordFailure(Qwen3DownloaderError.invalidHTTPResponse(filename: spec.filename))
+                    completionHandler(.cancel)
                     return
                 }
-                try openPartFileForResume(at: requestedResumeOffset)
-                receivedBytesForFile = requestedResumeOffset
-                reportProgress(force: true)
+                guard !cancelled else { completionHandler(.cancel); return }
+                try openPartFile(resumeAt: resumeOffset)
+                receivedBytes = resumeOffset
+                progress.update(filename: spec.filename, bytes: receivedBytes, force: true)
                 completionHandler(.allow)
-            } else if httpResponse.statusCode == 200 {
-                try openPartFileFromScratch()
-                receivedBytesForFile = 0
-                reportProgress(force: true)
+            case (200, _):
+                guard !cancelled else { completionHandler(.cancel); return }
+                try openPartFile(resumeAt: nil)
+                receivedBytes = 0
+                progress.update(filename: spec.filename, bytes: 0, force: true)
                 completionHandler(.allow)
-            } else {
-                failAndCancel(
-                    Qwen3DownloaderError.httpStatus(code: httpResponse.statusCode, filename: spec.filename),
-                    completionHandler: completionHandler
-                )
+            default:
+                recordFailure(Qwen3DownloaderError.httpStatus(code: http.statusCode, filename: spec.filename))
+                completionHandler(.cancel)
             }
         } catch {
-            failAndCancel(error, completionHandler: completionHandler)
+            recordFailure(error)
+            completionHandler(.cancel)
         }
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard !checkCancelled(), let fileHandle else { return }
+        guard !cancelled, let fileHandle else { return }
         do {
-            let nextTotal = receivedBytesForFile + Int64(data.count)
+            let nextTotal = receivedBytes + Int64(data.count)
             if nextTotal > spec.expectedBytes {
-                closeFileHandle()
-                try? FileManager.default.removeItem(at: partURL)
-                setFailureOverrideIfNeeded(Qwen3DownloaderError.oversizedResponse(filename: spec.filename))
+                closeHandle()
+                if !cancelled { try? FileManager.default.removeItem(at: partURL) }
+                recordFailure(Qwen3DownloaderError.oversizedResponse(filename: spec.filename))
                 dataTask.cancel()
                 return
             }
             try fileHandle.write(contentsOf: data)
-            receivedBytesForFile = nextTotal
-            reportProgress(force: false)
+            receivedBytes = nextTotal
+            progress.update(filename: spec.filename, bytes: receivedBytes)
         } catch {
-            closeFileHandle()
-            setFailureOverrideIfNeeded(error)
+            recordFailure(error)
             dataTask.cancel()
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        closeFileHandle()
+        finish(error: error, shouldInvalidateSession: true)
+    }
 
-        lock.lock()
-        let cancelled = isCancelled
-        let overrideError = failureOverride
-        let activeContinuation = continuation
-        continuation = nil
-        let activeSession = self.session
-        self.session = nil
-        self.task = nil
-        lock.unlock()
+    func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {
+        finish(error: error ?? CancellationError(), shouldInvalidateSession: false)
+    }
 
-        activeSession?.finishTasksAndInvalidate()
+    private func finish(error: Error?, shouldInvalidateSession: Bool) {
+        closeHandle()
+        let (wasCancelled, overrideError, activeContinuation, activeSession) = lock.withLock {
+            let snapshot = (isCancelled, failureOverride, continuation, session)
+            (continuation, session, task) = (nil, nil, nil)
+            return snapshot
+        }
+        if shouldInvalidateSession { activeSession?.finishTasksAndInvalidate() }
 
         guard let activeContinuation else { return }
-        if cancelled {
+        if wasCancelled {
             activeContinuation.resume(throwing: CancellationError())
         } else if let overrideError {
             activeContinuation.resume(throwing: overrideError)
         } else if let error {
             let nsError = error as NSError
-            if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
-                activeContinuation.resume(throwing: CancellationError())
-            } else {
-                activeContinuation.resume(throwing: error)
-            }
+            let resolved: Error = (nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled)
+                ? CancellationError() : error
+            activeContinuation.resume(throwing: resolved)
         } else {
             activeContinuation.resume(returning: ())
         }
     }
 
-    private func openPartFileFromScratch() throws {
-        closeFileHandle()
-        let fileManager = FileManager.default
-        if fileManager.fileExists(atPath: partURL.path) {
-            try fileManager.removeItem(at: partURL)
+    private func openPartFile(resumeAt offset: Int64?) throws {
+        closeHandle()
+        if let offset {
+            let handle = try FileHandle(forWritingTo: partURL)
+            try handle.truncate(atOffset: UInt64(offset))
+            try handle.seekToEnd()
+            fileHandle = handle
+        } else {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: partURL.path) { try fm.removeItem(at: partURL) }
+            fm.createFile(atPath: partURL.path, contents: nil)
+            fileHandle = try FileHandle(forWritingTo: partURL)
         }
-        fileManager.createFile(atPath: partURL.path, contents: nil)
-        fileHandle = try FileHandle(forWritingTo: partURL)
     }
 
-    private func openPartFileForResume(at offset: Int64) throws {
-        closeFileHandle()
-        let handle = try FileHandle(forWritingTo: partURL)
-        try handle.truncate(atOffset: UInt64(offset))
-        try handle.seekToEnd()
-        fileHandle = handle
-    }
-
-    private func closeFileHandle() {
-        guard let handle = fileHandle else { return }
+    private func closeHandle() {
+        try? fileHandle?.close()
         fileHandle = nil
-        try? handle.close()
     }
 
-    private func reportProgress(force: Bool) {
-        guard totalBytes > 0 else { return }
-        let fraction = Double(completedBytesBeforeCurrent + receivedBytesForFile) / Double(totalBytes)
-        progressLimiter.report(fraction: fraction, force: force)
-    }
-
-    private func checkCancelled() -> Bool {
-        lock.lock()
-        let cancelled = isCancelled
-        lock.unlock()
-        return cancelled
-    }
-
-    private func setFailureOverrideIfNeeded(_ error: Error) {
-        lock.lock()
-        if failureOverride == nil {
-            failureOverride = error
-        }
-        lock.unlock()
-    }
-
-    private func failAndCancel(
-        _ error: Error,
-        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
-    ) {
-        closeFileHandle()
-        setFailureOverrideIfNeeded(error)
-        completionHandler(.cancel)
-    }
-
-    private static func matchesExpectedRangeStart(_ response: HTTPURLResponse, offset: Int64) -> Bool {
-        guard let contentRange = response.value(forHTTPHeaderField: "Content-Range") else {
-            return true
-        }
-        return contentRange.lowercased().hasPrefix("bytes \(offset)-")
+    private func recordFailure(_ error: Error) {
+        closeHandle()
+        lock.withLock { if failureOverride == nil { failureOverride = error } }
     }
 }
 
@@ -738,18 +536,12 @@ private enum Qwen3DownloaderError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .insufficientDiskSpace:
-            "Not enough free disk space. Need at least 1.5 GB available."
-        case let .invalidHTTPResponse(filename):
-            "Unexpected server response while downloading \(filename)."
-        case let .httpStatus(code, filename):
-            "Download failed (HTTP \(code)) for \(filename)."
-        case let .oversizedResponse(filename):
-            "Download size exceeded expected size for \(filename)."
-        case let .incompleteTransfer(filename, _, _):
-            "Download of \(filename) was interrupted. Try again to resume."
-        case let .integrityMismatch(filename):
-            "Downloaded file \(filename) failed integrity verification. Please try again."
+        case .insufficientDiskSpace: "Not enough free disk space. Need at least 1.5 GB available."
+        case let .invalidHTTPResponse(filename): "Unexpected server response while downloading \(filename)."
+        case let .httpStatus(code, filename): "Download failed (HTTP \(code)) for \(filename)."
+        case let .oversizedResponse(filename): "Download size exceeded expected size for \(filename)."
+        case let .incompleteTransfer(filename, _, _): "Download of \(filename) was interrupted. Try again to resume."
+        case let .integrityMismatch(filename): "Downloaded file \(filename) failed integrity verification. Please try again."
         }
     }
 }

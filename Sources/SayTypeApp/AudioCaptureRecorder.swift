@@ -47,49 +47,12 @@ final class AudioCaptureRecorder {
     func start() throws {
         cancel()
 
-        let engine = AVAudioEngine()
-        let selectedInput = try CoreAudioInputDevice.applyPreferredInput(to: engine)
-        AppLog.write("audio capture selected input \(selectedInput.name) transport=\(selectedInput.transport.rawValue)")
-
-        let inputFormat = engine.inputNode.inputFormat(forBus: 0)
-        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
-            throw AudioCaptureError.invalidInputFormat
-        }
-
-        let converter = try Mono16kConverter(inputFormat: inputFormat, outputFormat: targetFormat)
         let accumulator = SampleAccumulator(
             initialCapacity: Self.initialSampleCapacity,
             maximumSampleCount: Self.maximumSampleCount
         )
-
-        installCaptureTap(
-            on: engine.inputNode,
-            format: inputFormat,
-            converter: converter,
-            accumulator: accumulator
-        )
-
-        do {
-            try engine.start()
-        } catch {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
-            throw error
-        }
-
-        self.engine = engine
+        try configureAndStartEngine(accumulator: accumulator)
         self.accumulator = accumulator
-        self.activeInputFormat = inputFormat
-
-        configChangeObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange,
-            object: engine,
-            queue: .main
-        ) { [weak self, weak engine] _ in
-            Task { @MainActor [weak self, weak engine] in
-                self?.handleConfigurationChange(for: engine)
-            }
-        }
     }
 
     func stop() -> [Float] {
@@ -118,6 +81,49 @@ final class AudioCaptureRecorder {
         activeInputFormat = nil
     }
 
+    @discardableResult
+    private func configureAndStartEngine(accumulator: SampleAccumulator) throws -> AVAudioFormat {
+        teardownEngine()
+
+        let engine = AVAudioEngine()
+        let selectedInput = try CoreAudioInputDevice.applyPreferredInput(to: engine)
+        AppLog.write("audio capture selected input \(selectedInput.name) transport=\(selectedInput.transport.rawValue)")
+
+        let inputFormat = engine.inputNode.outputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            throw AudioCaptureError.invalidInputFormat
+        }
+
+        let converter = try Mono16kConverter(inputFormat: inputFormat, outputFormat: targetFormat)
+        installCaptureTap(
+            on: engine.inputNode,
+            format: inputFormat,
+            converter: converter,
+            accumulator: accumulator
+        )
+
+        do {
+            try engine.start()
+        } catch {
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+            throw error
+        }
+
+        self.engine = engine
+        self.activeInputFormat = inputFormat
+        configChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self, weak engine] _ in
+            Task { @MainActor [weak self, weak engine] in
+                self?.handleConfigurationChange(for: engine)
+            }
+        }
+        return inputFormat
+    }
+
     private func handleConfigurationChange(for changedEngine: AVAudioEngine?) {
         guard !isReconfiguring,
               let engine,
@@ -126,7 +132,7 @@ final class AudioCaptureRecorder {
             return
         }
 
-        let currentFormat = engine.inputNode.inputFormat(forBus: 0)
+        let currentFormat = engine.inputNode.outputFormat(forBus: 0)
         if engine.isRunning,
            let previousFormat = activeInputFormat,
            currentFormat.isEquivalentPCMFormat(to: previousFormat) {
@@ -137,33 +143,10 @@ final class AudioCaptureRecorder {
         defer { isReconfiguring = false }
 
         AppLog.write("audio capture configuration changed; reconfiguring engine")
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-
-        if let selected = try? CoreAudioInputDevice.applyPreferredInput(to: engine) {
-            AppLog.write("audio capture reselected input \(selected.name) transport=\(selected.transport.rawValue)")
-        }
-
-        let refreshedFormat = engine.inputNode.inputFormat(forBus: 0)
-        guard refreshedFormat.sampleRate > 0, refreshedFormat.channelCount > 0 else {
-            AppLog.write("audio capture reconfiguration skipped: invalid input format")
-            return
-        }
-
         do {
-            let converter = try Mono16kConverter(inputFormat: refreshedFormat, outputFormat: targetFormat)
-            installCaptureTap(
-                on: engine.inputNode,
-                format: refreshedFormat,
-                converter: converter,
-                accumulator: accumulator
-            )
-            try engine.start()
-            activeInputFormat = refreshedFormat
+            let refreshedFormat = try configureAndStartEngine(accumulator: accumulator)
             AppLog.write("audio capture reconfigured sampleRate=\(Int(refreshedFormat.sampleRate)) channels=\(refreshedFormat.channelCount)")
         } catch {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
             AppLog.write("audio capture reconfiguration failed: \(error.localizedDescription)")
         }
     }
@@ -263,7 +246,7 @@ private final class Mono16kConverter: @unchecked Sendable {
         }
 
         let ratio = outputFormat.sampleRate / max(inputFormat.sampleRate, 1)
-        let capacity = AVAudioFrameCount(ceil(Double(input.frameLength) * ratio)) + 64
+        let capacity = AVAudioFrameCount(ceil(Double(input.frameLength) * ratio)) + 256
         guard let output = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity) else {
             return
         }
