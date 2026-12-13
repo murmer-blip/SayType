@@ -80,7 +80,6 @@ final class StatusItemController: NSObject {
         isRemovingBilingualModel = removing
         updateModeMenuItems()
     }
-    #endif
 
     func showError(title: String, message: String) {
         NSApp.activate()
@@ -91,6 +90,7 @@ final class StatusItemController: NSObject {
         alert.addButton(withTitle: "OK")
         _ = alert.runModal()
     }
+    #endif
 
     private func configureMenu() {
         menu.autoenablesItems = false
@@ -245,7 +245,7 @@ final class StatusItemController: NSObject {
         NSApp.activate()
         let alert = NSAlert()
         alert.messageText = "Download Bilingual speech model?"
-        alert.informativeText = "Download the ~680 MB on-device English + 中文 model from Hugging Face? (Downloads may not work from mainland China.)"
+        alert.informativeText = "Downloads the ~680 MB on-device English + 中文 model from Hugging Face (may not work from mainland China)."
         alert.addButton(withTitle: "Download")
         alert.addButton(withTitle: "Cancel")
         if alert.runModal() == .alertFirstButtonReturn {

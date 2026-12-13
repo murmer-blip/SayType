@@ -19,6 +19,7 @@ final class DictationCoordinator {
 
     private var state: SayTypeState = .idle
     private var resetTask: Task<Void, Never>?
+    private var pendingCancelTask: Task<Void, Never>?
     private var capsLockEnabledAtRecordingStart = false
     private var sessionEngine: (any DictationEngine)?
     private var pendingModeAfterIdle: DictationMode?
@@ -158,6 +159,13 @@ final class DictationCoordinator {
 
     private func startRecording() async {
         resetTask?.cancel()
+        if let cancelTask = pendingCancelTask {
+            publish(.preparing)
+            await cancelTask.value
+            if pendingCancelTask == cancelTask {
+                pendingCancelTask = nil
+            }
+        }
 
         if currentMode == .bilingual && !isBilingualModelInstalled() {
             capsLockEnabledAtRecordingStart = false
@@ -198,15 +206,12 @@ final class DictationCoordinator {
     }
 
     private func handleRuntimeRecordingFailure(_ error: Error) {
-        guard case .recording = state else { return }
-        let engine = sessionEngine ?? activeEngine
+        guard case .recording = state, let engine = sessionEngine else { return }
         sessionEngine = nil
         capsLockEnabledAtRecordingStart = false
         logError("recording interrupted", error: error)
-        Task {
-            await engine.cancel()
-            publish(.failed(message: friendly(error)))
-        }
+        pendingCancelTask = Task { await engine.cancel() }
+        publish(.failed(message: friendly(error)))
     }
 
     private func stopAndPaste() async {

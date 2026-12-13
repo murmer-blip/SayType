@@ -34,7 +34,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             stateChanged: { [weak self, weak statusItemController] state in
                 statusItemController?.render(state)
                 if !state.isBusy {
-                    self?.presentPendingAlertIfNeeded()
+                    Task { @MainActor [weak self] in
+                        self?.presentPendingAlertIfNeeded()
+                    }
                 }
             }
         )

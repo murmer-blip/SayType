@@ -122,8 +122,8 @@ if [[ "$DISABLE_MLX" == "1" ]]; then
 else
   ensure_xcode_developer_dir
   if [[ "$UNIVERSAL" -eq 1 ]]; then
-    swift build -c "$CONFIGURATION" --product SayType --arch arm64
-    ARM64_BIN_DIR="$(swift build -c "$CONFIGURATION" --product SayType --arch arm64 --show-bin-path)"
+    SAYTYPE_DISABLE_MLX=0 swift build -c "$CONFIGURATION" --product SayType --arch arm64
+    ARM64_BIN_DIR="$(SAYTYPE_DISABLE_MLX=0 swift build -c "$CONFIGURATION" --product SayType --arch arm64 --show-bin-path)"
 
     rm -rf "$X86_SCRATCH"
     if [[ -d "$ROOT/.build/checkouts" && -f "$ROOT/.build/workspace-state.json" ]]; then
@@ -141,8 +141,8 @@ else
     lipo -create "$ARM64_BIN_DIR/SayType" "$X86_BIN_DIR/SayType" -output "$MACOS/SayType"
     rm -rf "$X86_SCRATCH"
   else
-    swift build -c "$CONFIGURATION" --product SayType
-    BIN_DIR="$(swift build -c "$CONFIGURATION" --product SayType --show-bin-path)"
+    SAYTYPE_DISABLE_MLX=0 swift build -c "$CONFIGURATION" --product SayType
+    BIN_DIR="$(SAYTYPE_DISABLE_MLX=0 swift build -c "$CONFIGURATION" --product SayType --show-bin-path)"
     cp "$BIN_DIR/SayType" "$MACOS/SayType"
   fi
 

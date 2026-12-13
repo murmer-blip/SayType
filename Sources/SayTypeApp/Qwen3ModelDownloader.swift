@@ -1,6 +1,7 @@
 #if SAYTYPE_MLX
 import CryptoKit
 import Foundation
+import os
 import SayTypeCore
 
 @MainActor
@@ -83,6 +84,7 @@ final class Qwen3ModelDownloader {
 
     func cancelDownload() {
         generation &+= 1
+        let cancelGen = generation
         let previousTask = activeTask
         let stagingDir = stagingDirectory
         previousTask?.cancel()
@@ -93,6 +95,9 @@ final class Qwen3ModelDownloader {
             let fm = self?.fileManager ?? .default
             if fm.fileExists(atPath: stagingDir.path) { try? fm.removeItem(at: stagingDir) }
             AppLog.write("qwen3 download cancelled and staging directory removed")
+            if let self, self.generation == cancelGen {
+                self.activeTask = nil
+            }
         }
     }
 
@@ -141,19 +146,25 @@ final class Qwen3ModelDownloader {
         let modelDir = Qwen3ModelManifest.modelDirectory(in: modelsDirectory, fileManager: fm)
         try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
 
-        var completedByFile = scanStagedBytes(in: stagingDir, fileManager: fm)
-        var lastReportTime = ContinuousClock.now - .seconds(1)
-        var lastFraction: Double = -1
+        struct ProgressState {
+            var completedByFile: [String: Int64]
+            var lastReportTime = ContinuousClock.now - .seconds(1)
+            var lastFraction: Double = -1
+        }
+        let progressLock = OSAllocatedUnfairLock(initialState: ProgressState(completedByFile: scanStagedBytes(in: stagingDir, fileManager: fm)))
 
-        func report(_ filename: String, bytes: Int64, force: Bool = false) {
+        let report: @Sendable (String, Int64, Bool) -> Void = { filename, bytes, force in
             guard Qwen3ModelManifest.totalBytes > 0 else { return }
-            completedByFile[filename] = max(0, bytes)
-            let fraction = min(1, max(0, Double(completedByFile.values.reduce(0, +)) / Double(Qwen3ModelManifest.totalBytes)))
-            let now = ContinuousClock.now
-            guard force || lastFraction < 0 || abs(fraction - lastFraction) >= 0.005 || lastReportTime.duration(to: now) >= .milliseconds(50) else { return }
-            lastReportTime = now
-            lastFraction = fraction
-            onProgress(fraction)
+            let fractionToSend: Double? = progressLock.withLock { state in
+                state.completedByFile[filename] = max(0, bytes)
+                let fraction = min(1, max(0, Double(state.completedByFile.values.reduce(0, +)) / Double(Qwen3ModelManifest.totalBytes)))
+                let now = ContinuousClock.now
+                guard force || state.lastFraction < 0 || abs(fraction - state.lastFraction) >= 0.005 || state.lastReportTime.duration(to: now) >= .milliseconds(50) else { return nil }
+                state.lastReportTime = now
+                state.lastFraction = fraction
+                return fraction
+            }
+            if let fractionToSend { onProgress(fractionToSend) }
         }
 
         for spec in Qwen3ModelManifest.files {
@@ -164,14 +175,14 @@ final class Qwen3ModelDownloader {
             if let size = regularFileSize(at: finalURL, fileManager: fm) {
                 if size == spec.expectedBytes {
                     if !Task.isCancelled { try? fm.removeItem(at: partURL) }
-                    report(spec.filename, bytes: spec.expectedBytes)
+                    report(spec.filename, spec.expectedBytes, false)
                     continue
                 } else if !Task.isCancelled { try? fm.removeItem(at: finalURL) }
             }
             if let size = regularFileSize(at: partURL, fileManager: fm) {
                 if size == spec.expectedBytes {
                     try fm.moveItem(at: partURL, to: finalURL)
-                    report(spec.filename, bytes: spec.expectedBytes)
+                    report(spec.filename, spec.expectedBytes, false)
                     continue
                 } else if size > spec.expectedBytes, !Task.isCancelled { try? fm.removeItem(at: partURL) }
             }
@@ -179,12 +190,12 @@ final class Qwen3ModelDownloader {
             let url = Qwen3ModelManifest.fileURL(for: spec)
             let offset = regularFileSize(at: partURL, fileManager: fm) ?? 0
             do {
-                try await downloadFile(spec: spec, from: url, to: partURL, resumeOffset: offset) { report(spec.filename, bytes: $0, force: $1) }
+                try await downloadFile(spec: spec, from: url, to: partURL, resumeOffset: offset) { report(spec.filename, $0, $1) }
             } catch TransferError.httpStatus(416, _) where offset > 0 {
                 try Task.checkCancellation()
                 try? fm.removeItem(at: partURL)
-                report(spec.filename, bytes: 0, force: true)
-                try await downloadFile(spec: spec, from: url, to: partURL, resumeOffset: 0) { report(spec.filename, bytes: $0, force: $1) }
+                report(spec.filename, 0, true)
+                try await downloadFile(spec: spec, from: url, to: partURL, resumeOffset: 0) { report(spec.filename, $0, $1) }
             }
 
             try Task.checkCancellation()
@@ -195,7 +206,7 @@ final class Qwen3ModelDownloader {
             }
             if fm.fileExists(atPath: finalURL.path) { try fm.removeItem(at: finalURL) }
             try fm.moveItem(at: partURL, to: finalURL)
-            report(spec.filename, bytes: spec.expectedBytes, force: true)
+            report(spec.filename, spec.expectedBytes, true)
         }
 
         // Verify exact byte size and streaming SHA256 for all files before atomic promotion.
@@ -215,52 +226,77 @@ final class Qwen3ModelDownloader {
     }
 
     private nonisolated static func downloadFile(
-        spec: Qwen3ModelFileSpec, from url: URL, to partURL: URL, resumeOffset: Int64, onBytes: (Int64, Bool) -> Void
+        spec: Qwen3ModelFileSpec, from url: URL, to partURL: URL, resumeOffset: Int64, onBytes: @escaping @Sendable (Int64, Bool) -> Void
     ) async throws {
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         if resumeOffset > 0 { request.setValue("bytes=\(resumeOffset)-", forHTTPHeaderField: "Range") }
 
-        let (http, chunks, cancelStream) = try await HTTPChunkStream.open(request: request)
-        defer { cancelStream() }
-
-        let handle: FileHandle
-        var receivedBytes: Int64
-        switch (http.statusCode, resumeOffset > 0) {
-        case (206, true):
-            let range = http.value(forHTTPHeaderField: "Content-Range")?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard let range, range.hasPrefix("bytes \(resumeOffset)-") else {
-                if !Task.isCancelled { try? FileManager.default.removeItem(at: partURL) }
-                throw TransferError.invalidResponse(spec.filename, detail: "bad Content-Range")
-            }
-            handle = try FileHandle(forWritingTo: partURL)
-            try handle.truncate(atOffset: UInt64(resumeOffset))
-            try handle.seekToEnd()
-            receivedBytes = resumeOffset
-        case (200, _):
-            let fm = FileManager.default
-            if fm.fileExists(atPath: partURL.path) { try fm.removeItem(at: partURL) }
-            fm.createFile(atPath: partURL.path, contents: nil)
-            handle = try FileHandle(forWritingTo: partURL)
-            receivedBytes = 0
-        default:
-            throw TransferError.httpStatus(http.statusCode, spec.filename)
+        struct WriterState: @unchecked Sendable {
+            var handle: FileHandle?
+            var receivedBytes: Int64 = 0
+            var closed = false
         }
-        defer { try? handle.close() }
-        onBytes(receivedBytes, true)
-
-        for try await chunk in chunks {
-            try Task.checkCancellation()
-            let nextTotal = receivedBytes + Int64(chunk.count)
-            if nextTotal > spec.expectedBytes {
-                try? handle.close()
-                if !Task.isCancelled { try? FileManager.default.removeItem(at: partURL) }
-                throw TransferError.oversized(spec.filename)
+        let writer = OSAllocatedUnfairLock(initialState: WriterState())
+        defer {
+            writer.withLock { state in
+                state.closed = true
+                try? state.handle?.close()
+                state.handle = nil
             }
-            try handle.write(contentsOf: chunk)
-            receivedBytes = nextTotal
-            onBytes(receivedBytes, false)
+        }
+
+        try await HTTPStreamTransfer.download(
+            request: request,
+            onResponse: { http in
+                let initialBytes: Int64 = try writer.withLock { state in
+                    guard !state.closed else { throw CancellationError() }
+                    switch (http.statusCode, resumeOffset > 0) {
+                    case (206, true):
+                        let range = http.value(forHTTPHeaderField: "Content-Range")?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        guard let range, range.hasPrefix("bytes \(resumeOffset)-") else {
+                            try? FileManager.default.removeItem(at: partURL)
+                            throw TransferError.invalidResponse(spec.filename, detail: "bad Content-Range")
+                        }
+                        let handle = try FileHandle(forWritingTo: partURL)
+                        state.handle = handle
+                        try handle.truncate(atOffset: UInt64(resumeOffset))
+                        try handle.seekToEnd()
+                        state.receivedBytes = resumeOffset
+                        return resumeOffset
+                    case (200, _):
+                        let fm = FileManager.default
+                        if fm.fileExists(atPath: partURL.path) { try fm.removeItem(at: partURL) }
+                        fm.createFile(atPath: partURL.path, contents: nil)
+                        state.handle = try FileHandle(forWritingTo: partURL)
+                        state.receivedBytes = 0
+                        return 0
+                    default:
+                        throw TransferError.httpStatus(http.statusCode, spec.filename)
+                    }
+                }
+                onBytes(initialBytes, true)
+            },
+            onChunk: { chunk in
+                let nextTotal: Int64 = try writer.withLock { state in
+                    guard !state.closed, let handle = state.handle else { throw CancellationError() }
+                    let total = state.receivedBytes + Int64(chunk.count)
+                    if total > spec.expectedBytes {
+                        try? handle.close()
+                        state.handle = nil
+                        try? FileManager.default.removeItem(at: partURL)
+                        throw TransferError.oversized(spec.filename)
+                    }
+                    try handle.write(contentsOf: chunk)
+                    state.receivedBytes = total
+                    return total
+                }
+                onBytes(nextTotal, false)
+            }
+        )
+        guard writer.withLock({ $0.handle != nil }) else {
+            throw URLError(.badServerResponse)
         }
     }
 
@@ -330,18 +366,34 @@ final class Qwen3ModelDownloader {
     }
 }
 
-/// Wire-speed chunked async byte stream over `URLSessionDataDelegate` (avoids byte-by-byte `URLSession.AsyncBytes` overhead on 708 MB downloads).
-private final class HTTPChunkStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let streamContinuation: AsyncThrowingStream<Data, Error>.Continuation
-    private var responseContinuation: CheckedContinuation<HTTPURLResponse, Error>?
+/// Wire-speed chunked transfer over `URLSessionDataDelegate` with synchronous callbacks (preserves TCP backpressure and constant sub-MB RAM).
+private final class HTTPStreamTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private struct State {
+        var continuation: CheckedContinuation<Void, Error>?
+        var session: URLSession?
+        var task: URLSessionDataTask?
+        var isCancelled = false
+        var isFinished = false
+    }
 
-    private init(_ streamContinuation: AsyncThrowingStream<Data, Error>.Continuation) { self.streamContinuation = streamContinuation }
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let onResponse: @Sendable (HTTPURLResponse) throws -> Void
+    private let onChunk: @Sendable (Data) throws -> Void
 
-    static func open(request: URLRequest) async throws -> (HTTPURLResponse, AsyncThrowingStream<Data, Error>, @Sendable () -> Void) {
-        var cont: AsyncThrowingStream<Data, Error>.Continuation?
-        let stream = AsyncThrowingStream<Data, Error> { cont = $0 }
-        let delegate = HTTPChunkStream(cont!)
+    private init(
+        onResponse: @escaping @Sendable (HTTPURLResponse) throws -> Void,
+        onChunk: @escaping @Sendable (Data) throws -> Void
+    ) {
+        self.onResponse = onResponse
+        self.onChunk = onChunk
+    }
 
+    static func download(
+        request: URLRequest,
+        onResponse: @escaping @Sendable (HTTPURLResponse) throws -> Void,
+        onChunk: @escaping @Sendable (Data) throws -> Void
+    ) async throws {
+        let transfer = HTTPStreamTransfer(onResponse: onResponse, onChunk: onChunk)
         let config = URLSessionConfiguration.ephemeral
         config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = 60
@@ -351,42 +403,72 @@ private final class HTTPChunkStream: NSObject, URLSessionDataDelegate, @unchecke
         queue.name = "com.saytype.qwen3.download"
         queue.maxConcurrentOperationCount = 1
 
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: queue)
+        let session = URLSession(configuration: config, delegate: transfer, delegateQueue: queue)
         let dataTask = session.dataTask(with: request)
-        let cancel: @Sendable () -> Void = { dataTask.cancel(); session.invalidateAndCancel() }
-        cont?.onTermination = { _ in cancel() }
+        transfer.state.withLock { $0.session = session; $0.task = dataTask }
 
-        let response = try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (c: CheckedContinuation<HTTPURLResponse, Error>) in
-                if Task.isCancelled { c.resume(throwing: CancellationError()); cancel(); return }
-                delegate.responseContinuation = c
-                dataTask.resume()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+                let shouldStart = transfer.state.withLock { s -> Bool in
+                    if s.isCancelled || s.isFinished || Task.isCancelled {
+                        s.isCancelled = true; s.isFinished = true; s.task = nil; s.session = nil
+                        return false
+                    }
+                    s.continuation = c
+                    return true
+                }
+                if shouldStart { dataTask.resume() }
+                else { dataTask.cancel(); session.invalidateAndCancel(); c.resume(throwing: CancellationError()) }
             }
-        } onCancel: { cancel() }
-        return (response, stream, cancel)
+        } onCancel: {
+            transfer.finish(result: .failure(CancellationError()), cancelSession: true, markCancelled: true)
+        }
     }
+
+    private var isStopped: Bool { state.withLock { $0.isCancelled || $0.isFinished } }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard !isStopped else { completionHandler(.cancel); return }
         guard let http = response as? HTTPURLResponse else {
-            responseContinuation?.resume(throwing: URLError(.badServerResponse))
-            responseContinuation = nil
             completionHandler(.cancel)
+            finish(result: .failure(URLError(.badServerResponse)), cancelSession: true)
             return
         }
-        responseContinuation?.resume(returning: http)
-        responseContinuation = nil
-        completionHandler(.allow)
+        do { try onResponse(http); completionHandler(.allow) }
+        catch { completionHandler(.cancel); finish(result: .failure(error), cancelSession: true) }
     }
 
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) { streamContinuation.yield(data) }
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) { finish(error: error, invalidate: session) }
-    func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) { finish(error: error ?? CancellationError(), invalidate: nil) }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !isStopped else { return }
+        do { try onChunk(data) }
+        catch { dataTask.cancel(); finish(result: .failure(error), cancelSession: true) }
+    }
 
-    private func finish(error: Error?, invalidate session: URLSession?) {
-        let resolved: Error? = error.map { ($0 as NSError).domain == NSURLErrorDomain && ($0 as NSError).code == NSURLErrorCancelled ? CancellationError() : $0 }
-        if let pending = responseContinuation { responseContinuation = nil; pending.resume(throwing: resolved ?? URLError(.badServerResponse)) }
-        streamContinuation.finish(throwing: resolved)
-        session?.finishTasksAndInvalidate()
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            let ns = error as NSError
+            let mapped: Error = (ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled) ? CancellationError() : error
+            finish(result: .failure(mapped), cancelSession: false)
+        } else {
+            finish(result: .success(()), cancelSession: false)
+        }
+    }
+
+    func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {
+        finish(result: .failure(error ?? CancellationError()), cancelSession: false)
+    }
+
+    private func finish(result: Result<Void, Error>, cancelSession: Bool, markCancelled: Bool = false) {
+        let (cont, task, session) = state.withLock { s -> (CheckedContinuation<Void, Error>?, URLSessionDataTask?, URLSession?) in
+            if markCancelled { s.isCancelled = true }
+            guard !s.isFinished else { return (nil, nil, nil) }
+            s.isFinished = true
+            defer { s.continuation = nil; s.task = nil; s.session = nil }
+            return (s.continuation, s.task, s.session)
+        }
+        if cancelSession { task?.cancel(); session?.invalidateAndCancel() }
+        else { session?.finishTasksAndInvalidate() }
+        cont?.resume(with: result)
     }
 }
 #endif
