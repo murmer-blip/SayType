@@ -1,6 +1,6 @@
 # SayType
 
-Tiny macOS menu-bar dictation app using Apple native on-device speech.
+Tiny macOS menu-bar dictation app using Apple native on-device speech, with an optional on-device **Bilingual (English + 中文)** mode on Apple Silicon.
 
 ## Download or update
 
@@ -16,9 +16,9 @@ The release is signed with an Apple Development certificate and is not notarized
 - Press once to record, press again to finish and paste.
 - Caps Lock is captured when recording starts; when it is on, the final transcript is pasted in uppercase.
 - Dictation temporarily uses the clipboard, then restores its previous contents after a short delay. Any newer copy you make is preserved. Apps that take longer than half a second to read a paste may need you to dictate again.
-- Uses macOS 26 `SpeechAnalyzer` + `DictationTranscriber`.
-- Uses the current macOS keyboard/input source to choose the speech language at recording start. Switch to a Simplified Chinese input method with `Control+Space` before recording to dictate Mandarin; English is the fallback.
-- Prepares English and Simplified Chinese speech assets in the background after launch so recording can start promptly.
+- Two dictation modes in the menu bar:
+  - **Follow Keyboard (Apple)** (default): uses macOS 26 `SpeechAnalyzer` + `DictationTranscriber`, follows the current macOS keyboard/input source (`Control+Space` for Simplified Chinese, English fallback), and prewarms speech models in the background at launch so your first recording starts right away.
+  - **Bilingual (English + 中文)** (optional, Apple Silicon only): transcribes mixed English and Mandarin in one pass without switching keyboards. Choosing it in the menu bar offers a one-time ~680 MB on-device model download from Hugging Face (may not work from mainland China), and prewarms in the background when active. Switch back to Apple mode anytime to remove the downloaded model from the menu.
 - The menu-bar icon changes color and symbol for ready, hotkey, preparing, recording, finishing, pasting, finished, and error states.
 
 ## First launch
@@ -50,6 +50,8 @@ left as words in testing, while the two alternatives above produced the flag.
 Recognition and command coverage depend on Apple's language and OS support;
 the complete system Dictation command list is not guaranteed by the speech API.
 Preserving a tab character does not move focus or send a Tab keystroke.
+
+Bilingual mode mirrors Apple's documented spoken formatting and emoji commands using a built-in post-pass. Minor differences from Apple's native engine may exist.
 
 ## Build
 

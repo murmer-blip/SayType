@@ -24,7 +24,8 @@ enum DictationError: LocalizedError {
 }
 
 @MainActor
-final class NativeDictationService {
+final class NativeDictationService: DictationEngine {
+    var requiresSpeechAuthorization: Bool { true }
     private var engine: AVAudioEngine?
     private var analyzer: SpeechAnalyzer?
     private var transcriber: DictationTranscriber?
@@ -99,6 +100,11 @@ final class NativeDictationService {
         self.engine = engine
         self.analyzer = analyzer
         self.transcriber = transcriber
+    }
+
+    func stop(onStatus: @escaping (String) -> Void) async throws -> String {
+        _ = onStatus
+        return try await stop()
     }
 
     func stop() async throws -> String {
