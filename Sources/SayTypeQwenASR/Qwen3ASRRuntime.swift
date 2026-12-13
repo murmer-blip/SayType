@@ -109,6 +109,7 @@ public actor Qwen3ASRRuntime {
 
     private var state: State = .unloaded
     private var loadGeneration: UInt64 = 0
+    private var idleUnloadGeneration: UInt64 = 0
     private var deferredEvictionGeneration: UInt64 = 0
     private var activeRecordingSessions: Int = 0
     private var pendingTranscriptionAcquires: Int = 0
@@ -250,8 +251,7 @@ public actor Qwen3ASRRuntime {
     /// Acquires a recording session lease preventing mid-recording eviction.
     public func beginRecordingSession() {
         activeRecordingSessions += 1
-        idleUnloadTask?.cancel()
-        idleUnloadTask = nil
+        cancelIdleUnload()
         cancelDeferredEviction()
     }
 
@@ -279,28 +279,34 @@ public actor Qwen3ASRRuntime {
         guard !hasWarmedUp else { return }
         guard pressureLevel < .warning && !evictWhenIdle else { return }
 
-        if case .loaded(let loaded) = state {
-            idleUnloadTask?.cancel()
-            idleUnloadTask = nil
-            cancelDeferredEviction()
-            state = .transcribing(loaded)
-            await runOnMLXQueue {
-                let warmupSamples = [Float](repeating: 0.005, count: Qwen3ASRConfig.sampleRate)
-                _ = loaded.model.transcribeChunk(
-                    samples: warmupSamples,
-                    melExtractor: loaded.melExtractor,
-                    tokenizer: loaded.tokenizer,
-                    context: "",
-                    language: nil,
-                    maxTokens: 8
-                )
-                Memory.clearCache()
+        var didWarmup = false
+        do {
+            if case .loaded(let loaded) = state {
+                cancelIdleUnload()
+                cancelDeferredEviction()
+                state = .transcribing(loaded)
+                await runOnMLXQueue {
+                    let warmupSamples = [Float](repeating: 0.005, count: Qwen3ASRConfig.sampleRate)
+                    _ = loaded.model.transcribeChunk(
+                        samples: warmupSamples,
+                        melExtractor: loaded.melExtractor,
+                        tokenizer: loaded.tokenizer,
+                        context: "",
+                        language: nil,
+                        maxTokens: 8
+                    )
+                    Memory.clearCache()
+                }
+                hasWarmedUp = true
+                if case .transcribing = state {
+                    state = .loaded(loaded)
+                }
+                resumeAllTranscriptionWaiters()
+                didWarmup = true
             }
-            hasWarmedUp = true
-            if case .transcribing = state {
-                state = .loaded(loaded)
-            }
-            resumeAllTranscriptionWaiters()
+        }
+
+        if didWarmup {
             await applyPostActivityEvictionPolicy()
         }
     }
@@ -342,17 +348,19 @@ public actor Qwen3ASRRuntime {
 
                 let loadTask = Task.detached(priority: .userInitiated) { [weak self] () throws -> Void in
                     do {
-                        let loaded = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<LoadedQwen3ASR, Error>) in
+                        let loadedBox = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<ReleaseBox, Error>) in
                             queue.async {
                                 do {
                                     queueState.configureIfNeeded(metallib: metallib, cacheLimit: limit)
                                     let (model, tokenizer) = try Qwen3ASRModel.load(from: directory)
                                     let mel = Qwen3ASRMelSpectrogram()
                                     continuation.resume(
-                                        returning: LoadedQwen3ASR(
-                                            model: model,
-                                            tokenizer: tokenizer,
-                                            melExtractor: mel
+                                        returning: ReleaseBox(
+                                            LoadedQwen3ASR(
+                                                model: model,
+                                                tokenizer: tokenizer,
+                                                melExtractor: mel
+                                            )
                                         )
                                     )
                                 } catch {
@@ -360,7 +368,11 @@ public actor Qwen3ASRRuntime {
                                 }
                             }
                         }
-                        await self?.finishLoadingSuccess(loaded, generation: generation)
+                        if let self {
+                            await self.finishLoadingSuccess(loadedBox, generation: generation)
+                        } else {
+                            await Self.releaseAndClearCache(loadedBox, on: queue, queueState: queueState)
+                        }
                     } catch {
                         await self?.finishLoadingFailure(generation: generation)
                         throw error
@@ -382,11 +394,21 @@ public actor Qwen3ASRRuntime {
         }
     }
 
-    private func finishLoadingSuccess(_ loaded: LoadedQwen3ASR, generation: UInt64) async {
-        guard generation == loadGeneration, case .loading = state else {
+    private func finishLoadingSuccess(_ box: ReleaseBox, generation: UInt64) async {
+        var installed = false
+        do {
+            if generation == loadGeneration, case .loading = state, let loaded = box.value {
+                state = .loaded(loaded)
+                box.value = nil
+                installed = true
+            }
+        }
+
+        guard installed else {
+            await releaseAndClearCacheOnMLXQueue(box)
             return
         }
-        state = .loaded(loaded)
+
         if !hasActiveWorkOrSession && (evictWhenIdle || pressureLevel >= .warning) {
             await unload(reason: "evict_after_load")
         } else if !hasActiveWorkOrSession {
@@ -399,6 +421,9 @@ public actor Qwen3ASRRuntime {
             return
         }
         state = .unloaded
+        if !hasActiveWorkOrSession {
+            evictWhenIdle = false
+        }
     }
 
     public func transcribe(
@@ -416,26 +441,29 @@ public actor Qwen3ASRRuntime {
             )
         }
 
-        let loaded = try await acquireLoadedForTranscription()
-        idleUnloadTask?.cancel()
-        idleUnloadTask = nil
-        cancelDeferredEviction()
+        let output: Qwen3TranscriptionOutput
+        do {
+            let loaded = try await acquireLoadedForTranscription()
+            cancelIdleUnload()
+            cancelDeferredEviction()
 
-        let output = await runOnMLXQueue { () -> Qwen3TranscriptionOutput in
-            loaded.model.transcribe(
-                samples: samples,
-                melExtractor: loaded.melExtractor,
-                tokenizer: loaded.tokenizer,
-                context: context,
-                language: language
-            )
+            output = await runOnMLXQueue { () -> Qwen3TranscriptionOutput in
+                loaded.model.transcribe(
+                    samples: samples,
+                    melExtractor: loaded.melExtractor,
+                    tokenizer: loaded.tokenizer,
+                    context: context,
+                    language: language
+                )
+            }
+
+            hasWarmedUp = true
+            if case .transcribing = state {
+                state = .loaded(loaded)
+            }
+            resumeAllTranscriptionWaiters()
         }
 
-        hasWarmedUp = true
-        if case .transcribing = state {
-            state = .loaded(loaded)
-        }
-        resumeAllTranscriptionWaiters()
         await applyPostActivityEvictionPolicy()
         return output
     }
@@ -492,8 +520,7 @@ public actor Qwen3ASRRuntime {
     /// Evicts weights immediately if idle, otherwise marks `evictWhenIdle = true` for immediate post-session eviction.
     public func unload(reason: String) async {
         _ = reason
-        idleUnloadTask?.cancel()
-        idleUnloadTask = nil
+        cancelIdleUnload()
         cancelDeferredEviction()
 
         if hasActiveWorkOrSession {
@@ -501,20 +528,23 @@ public actor Qwen3ASRRuntime {
             return
         }
 
+        let boxToRelease: ReleaseBox?
         switch state {
         case .unloaded:
             evictWhenIdle = false
-            await releaseAndClearCacheOnMLXQueue(nil)
+            boxToRelease = nil
         case .loading, .transcribing:
             evictWhenIdle = true
+            return
         case .loaded(let loaded):
             evictWhenIdle = false
             // Extract into a short scope via ReleaseBox so the last strong reference drops
             // inside mlxQueue BEFORE Memory.clearCache() runs.
-            let box = ReleaseBox(loaded)
+            boxToRelease = ReleaseBox(loaded)
             state = .unloaded
-            await releaseAndClearCacheOnMLXQueue(box)
         }
+
+        await releaseAndClearCacheOnMLXQueue(boxToRelease)
     }
 
     private func cancelDeferredEviction() {
@@ -524,9 +554,17 @@ public actor Qwen3ASRRuntime {
     }
 
     private func scheduleDeferredEvictionIfNeeded() {
-        guard deferredEvictionTask == nil else { return }
         guard !hasActiveWorkOrSession && (evictWhenIdle || pressureLevel >= .warning) else { return }
-        guard case .loaded = state else { return }
+        switch state {
+        case .loaded:
+            break
+        case .unloaded:
+            evictWhenIdle = false
+            return
+        case .loading, .transcribing:
+            return
+        }
+        guard deferredEvictionTask == nil else { return }
 
         deferredEvictionGeneration &+= 1
         let generation = deferredEvictionGeneration
@@ -543,18 +581,34 @@ public actor Qwen3ASRRuntime {
         await unload(reason: pressureLevel >= .warning ? "deferred_pressure_eviction" : "deferred_eviction")
     }
 
-    private func scheduleIdleUnloadIfNeeded() {
+    private func cancelIdleUnload() {
+        idleUnloadGeneration &+= 1
         idleUnloadTask?.cancel()
         idleUnloadTask = nil
+    }
+
+    private func scheduleIdleUnloadIfNeeded() {
+        cancelIdleUnload()
         guard let timeout = idleTimeoutSeconds, !hasActiveWorkOrSession else { return }
         guard case .loaded = state else { return }
 
+        idleUnloadGeneration &+= 1
+        let generation = idleUnloadGeneration
         idleUnloadTask = Task { [weak self] in
             let nanos = UInt64(timeout * 1_000_000_000)
             try? await Task.sleep(nanoseconds: nanos)
             guard !Task.isCancelled else { return }
-            await self?.unload(reason: "idle_timeout")
+            await self?.runIdleUnloadIfStillNeeded(generation: generation)
         }
+    }
+
+    private func runIdleUnloadIfStillNeeded(generation: UInt64) async {
+        guard generation == idleUnloadGeneration else { return }
+        idleUnloadTask = nil
+        guard !Task.isCancelled else { return }
+        guard !hasActiveWorkOrSession else { return }
+        guard case .loaded = state else { return }
+        await unload(reason: "idle_timeout")
     }
 
     private final class ReleaseBox: @unchecked Sendable {
@@ -563,9 +617,16 @@ public actor Qwen3ASRRuntime {
     }
 
     private func releaseAndClearCacheOnMLXQueue(_ box: ReleaseBox?) async {
-        let queueState = mlxQueueState
+        await Self.releaseAndClearCache(box, on: mlxQueue, queueState: mlxQueueState)
+    }
+
+    private static func releaseAndClearCache(
+        _ box: ReleaseBox?,
+        on queue: DispatchQueue,
+        queueState: MLXQueueState
+    ) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            mlxQueue.async {
+            queue.async {
                 box?.value = nil
                 if queueState.initialized {
                     Memory.clearCache()
