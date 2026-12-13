@@ -8,8 +8,8 @@ Tiny macOS menu-bar dictation app using Apple native on-device speech, with an o
 |---|---|---|
 | **Privacy & offline** | **100% on-device** — audio never leaves your Mac, works offline (after one-time model download for Bilingual), no account | Cloud-processed — requires internet and sends audio/app context to servers (Privacy Mode available) |
 | **Price & limits** | **Free & unlimited** | Free tier capped at 2,000 words/week; Pro is \$15/month (\$144/year) |
-| **Stop-to-paste latency** | **~65 ms** (Apple streaming) / **~210–260 ms** (Bilingual, ~5 s clip on Apple M2 8 GB) | Cloud network + ASR + LLM round-trip |
-| **Mixed English + 中文** | **Mid-sentence switching** (1-word insertions and full clause switches) in Bilingual mode | Documents one language per dictation; handles familiar loanwords via cloud LLM, mid-sentence switching not guaranteed |
+| **Stop-to-paste latency** | **~0.6–1 s** (Apple) / **~1.5–2 s** (Bilingual, ~5 s clip on Apple M2 8 GB; ~230–280 ms raw model decode) | Cloud network + ASR + LLM round-trip |
+| **Mixed English + 中文** | **Mid-sentence switching** (1-word insertions and clause switches) in Bilingual mode; small on-device model can occasionally translate a word at a language boundary | Documents one language per dictation; handles familiar loanwords via cloud LLM, mid-sentence switching not guaranteed |
 | **AI rewriting & tone** | Verbatim dictation (keeps your words as spoken) | Removes filler words ("um"/"uh"), auto-edits self-corrections, adapts tone per app |
 | **Context & vocabulary** | Local `dictionary.json` hints | Uses active-app context (cloud) |
 | **Platforms & languages** | macOS 26+ (Bilingual mode: Apple Silicon, EN+ZH) | macOS, Windows, iOS, Android; 100+ languages |
@@ -104,7 +104,7 @@ SayType loads domain terminology from:
 
 If the file does not exist, SayType creates an empty local dictionary. `hints` are passed to the active speech recognizer (both Apple and Bilingual modes) as short contextual phrases, and optional `replace` entries are exact phrase rewrites applied before the transcript is pasted. Edits are picked up at the start of the next dictation session.
 
-The walkthrough lets you add one word or phrase per line with **Save hints**, or open the file in TextEdit with **Open hint file**. Added terms are recognition hints only; existing entries and replacements are preserved. Up to 100 unique hint phrases are supported. The save action reports a full list or malformed file instead of overwriting it. Personal hints stay on the current Mac and are not shared with other users or bundled into the app.
+The walkthrough lets you add one word or phrase per line with **Save hints**, or open the file in TextEdit with **Open hint file**. Added terms are recognition hints only; existing entries and replacements are preserved. Up to 100 unique hint phrases are supported (up to 30 are passed per session in Bilingual mode). The save action reports a full list or malformed file instead of overwriting it. Personal hints stay on the current Mac and are not shared with other users or bundled into the app.
 
 ## Signing
 
