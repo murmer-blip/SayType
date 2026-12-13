@@ -124,9 +124,7 @@ final class NativeDictationService: DictationEngine {
 
     func stop(onLoadingModel: @escaping (Bool) -> Void) async throws -> String {
         _ = onLoadingModel
-        engine?.inputNode.removeTap(onBus: 0)
-        engine?.stop()
-        engine?.reset()
+        teardownEngine()
         continuation?.finish()
 
         try await analyzer?.finalizeAndFinishThroughEndOfInput()
@@ -141,9 +139,7 @@ final class NativeDictationService: DictationEngine {
     }
 
     func cancel() async {
-        engine?.inputNode.removeTap(onBus: 0)
-        engine?.stop()
-        engine?.reset()
+        teardownEngine()
         continuation?.finish()
         await analyzer?.cancelAndFinishNow()
         analysisTask?.cancel()
@@ -151,8 +147,16 @@ final class NativeDictationService: DictationEngine {
         clearSession()
     }
 
+    private func teardownEngine() {
+        guard let engine else { return }
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        engine.reset()
+        self.engine = nil
+    }
+
     private func clearSession() {
-        engine = nil
+        teardownEngine()
         analyzer = nil
         transcriber = nil
         continuation = nil

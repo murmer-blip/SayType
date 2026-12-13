@@ -51,20 +51,22 @@ enum CoreAudioInputDevice {
     }
 
     private static func setInputDevice(_ deviceID: AUAudioObjectID, on inputNode: AVAudioInputNode) throws {
+        #if compiler(>=6.4)
         if #available(macOS 27.0, *) {
             try inputNode.withAUAudioUnit { audioUnit in
-                guard audioUnit.deviceID != deviceID else { return }
-                try audioUnit.setDeviceID(deviceID)
+                try applyDeviceID(deviceID, to: audioUnit)
             }
         } else {
-            let audioUnit = inputNode.auAudioUnit
-            guard audioUnit.deviceID != deviceID else { return }
-            try audioUnit.setDeviceID(deviceID)
+            try applyDeviceID(deviceID, to: inputNode.auAudioUnit)
         }
+        #else
+        try applyDeviceID(deviceID, to: inputNode.auAudioUnit)
+        #endif
     }
 
-    static func preferredInputDevice() -> AudioInputCandidate? {
-        AudioInputSelector.preferredInput(from: inputDevices())
+    private static func applyDeviceID(_ deviceID: AUAudioObjectID, to audioUnit: AUAudioUnit) throws {
+        guard audioUnit.deviceID != deviceID else { return }
+        try audioUnit.setDeviceID(deviceID)
     }
 
     static func inputDevices() -> [AudioInputCandidate] {
