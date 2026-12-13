@@ -36,11 +36,11 @@ body:
   - type: input
     id: version
     attributes:
-      label: SayType version
-      description: Release version you downloaded, or commit SHA if built from source.
-      placeholder: e.g. v0.2.0
+      label: SayType version (optional)
+      description: Check Finder → SayType.app → Get Info (⌘I), or share the commit SHA if built from source.
+      placeholder: e.g. 0.2.0
     validations:
-      required: true
+      required: false
 
   - type: input
     id: mac_details

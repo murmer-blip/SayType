@@ -16,7 +16,7 @@ body:
     id: chip
     attributes:
       label: Mac chip (optional)
-      description: Optional, but helpful—some on-device speech features depend on Apple Silicon.
+      description: Helps prioritize hardware support—some on-device speech features depend on Apple Silicon (Apple menu → About This Mac).
       options:
         - Apple Silicon (M1 / M2 / M3 / M4 / M5)
         - Intel
@@ -28,7 +28,7 @@ body:
     id: mac_details
     attributes:
       label: Mac model, memory, & macOS version (optional)
-      description: Optional context if you're open to testing builds or if hardware/OS version matters (Apple menu → About This Mac).
+      description: Helpful if hardware or OS version matters, or if you're open to testing builds (also in About This Mac).
       placeholder: e.g. M3 MacBook Air (16 GB), macOS 26.2
     validations:
       required: false
@@ -37,7 +37,7 @@ body:
     id: languages
     attributes:
       label: Languages or workflow (optional)
-      description: Optional—share the languages, keyboard input sources, or SayType version you use.
-      placeholder: e.g. Mandarin + English, SayType v0.2.0
+      description: SayType chooses dictation language from your active macOS keyboard input source and pastes into the active app—share the languages, input sources, or apps this affects.
+      placeholder: e.g. English + Simplified Chinese (Pinyin), Slack, Notes
     validations:
       required: false
