@@ -53,8 +53,22 @@ final class NativeDictationService: DictationEngine {
         try await ensureAssets(for: modules)
 
         let engine = AVAudioEngine()
+        var started = false
+        var tapInstalled = false
+        defer {
+            if !started {
+                if tapInstalled {
+                    engine.inputNode.removeTap(onBus: 0)
+                }
+                engine.stop()
+                engine.reset()
+            }
+        }
+
         let selectedInput = try CoreAudioInputDevice.applyPreferredInput(to: engine)
-        AppLog.write("selected input \(selectedInput.name) transport=\(selectedInput.transport.rawValue)")
+        AppLog.write(
+            "selected input \(selectedInput.name) transport=\(selectedInput.transport.rawValue) default=\(selectedInput.isDefault)"
+        )
 
         let input = engine.inputNode
         let naturalFormat = input.inputFormat(forBus: 0)
@@ -78,6 +92,9 @@ final class NativeDictationService: DictationEngine {
             throw DictationError.couldNotCreateBuffer
         }
 
+        self.analyzer = analyzer
+        self.transcriber = transcriber
+
         resultsTask = Task { @MainActor [weak self, transcriber] in
             do {
                 for try await result in transcriber.results {
@@ -98,17 +115,18 @@ final class NativeDictationService: DictationEngine {
             format: naturalFormat,
             sink: AnalyzerInputSink(converter: converter, continuation: analyzerInput.continuation)
         )
+        tapInstalled = true
 
         try engine.start()
+        started = true
         self.engine = engine
-        self.analyzer = analyzer
-        self.transcriber = transcriber
     }
 
     func stop(onLoadingModel: @escaping (Bool) -> Void) async throws -> String {
         _ = onLoadingModel
         engine?.inputNode.removeTap(onBus: 0)
         engine?.stop()
+        engine?.reset()
         continuation?.finish()
 
         try await analyzer?.finalizeAndFinishThroughEndOfInput()
@@ -125,6 +143,7 @@ final class NativeDictationService: DictationEngine {
     func cancel() async {
         engine?.inputNode.removeTap(onBus: 0)
         engine?.stop()
+        engine?.reset()
         continuation?.finish()
         await analyzer?.cancelAndFinishNow()
         analysisTask?.cancel()

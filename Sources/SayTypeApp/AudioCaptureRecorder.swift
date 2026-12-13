@@ -89,6 +89,7 @@ final class AudioCaptureRecorder {
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
+            engine.reset()
             self.engine = nil
         }
         activeInputFormat = nil
@@ -99,8 +100,22 @@ final class AudioCaptureRecorder {
         teardownEngine()
 
         let engine = AVAudioEngine()
+        var started = false
+        var tapInstalled = false
+        defer {
+            if !started {
+                if tapInstalled {
+                    engine.inputNode.removeTap(onBus: 0)
+                }
+                engine.stop()
+                engine.reset()
+            }
+        }
+
         let selectedInput = try CoreAudioInputDevice.applyPreferredInput(to: engine)
-        AppLog.write("audio capture selected input \(selectedInput.name) transport=\(selectedInput.transport.rawValue)")
+        AppLog.write(
+            "audio capture selected input \(selectedInput.name) transport=\(selectedInput.transport.rawValue) default=\(selectedInput.isDefault)"
+        )
 
         let inputFormat = engine.inputNode.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
@@ -121,14 +136,10 @@ final class AudioCaptureRecorder {
             converter: converter,
             accumulator: accumulator
         )
+        tapInstalled = true
 
-        do {
-            try engine.start()
-        } catch {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
-            throw error
-        }
+        try engine.start()
+        started = true
 
         self.engine = engine
         self.activeInputFormat = inputFormat

@@ -6,15 +6,12 @@ import SayTypeCore
 
 enum CoreAudioInputDeviceError: LocalizedError {
     case noInputDevices
-    case missingAudioUnit
     case couldNotSelectDevice(AudioInputCandidate, OSStatus)
 
     var errorDescription: String? {
         switch self {
         case .noInputDevices:
             "No usable microphone input device was found."
-        case .missingAudioUnit:
-            "Could not access the macOS microphone audio unit."
         case let .couldNotSelectDevice(candidate, status):
             "Could not use \(candidate.name) for microphone input. CoreAudio status \(status)."
         }
@@ -23,28 +20,47 @@ enum CoreAudioInputDeviceError: LocalizedError {
 
 enum CoreAudioInputDevice {
     static func applyPreferredInput(to engine: AVAudioEngine) throws -> AudioInputCandidate {
-        guard let selected = preferredInputDevice() else {
+        guard let action = AudioInputSelector.selectionAction(from: inputDevices()) else {
             throw CoreAudioInputDeviceError.noInputDevices
         }
 
-        guard let audioUnit = engine.inputNode.audioUnit else {
-            throw CoreAudioInputDeviceError.missingAudioUnit
+        switch action {
+        case .useSystemDefault(let selected):
+            return selected
+        case .overrideDevice(let selected, let fallbackDefault):
+            do {
+                try setInputDevice(AUAudioObjectID(selected.id), on: engine.inputNode)
+                return selected
+            } catch {
+                let nsError = error as NSError
+                let status: OSStatus = nsError.domain == NSOSStatusErrorDomain
+                    ? OSStatus(nsError.code)
+                    : kAudioHardwareUnspecifiedError
+                if let fallbackDefault {
+                    let format = engine.inputNode.outputFormat(forBus: 0)
+                    if format.sampleRate > 0 && format.channelCount > 0 {
+                        AppLog.write(
+                            "audio input override failed for \(selected.name) status=\(status); falling back to default input \(fallbackDefault.name)"
+                        )
+                        return fallbackDefault
+                    }
+                }
+                throw CoreAudioInputDeviceError.couldNotSelectDevice(selected, status)
+            }
         }
+    }
 
-        var deviceID = AudioDeviceID(selected.id)
-        let status = AudioUnitSetProperty(
-            audioUnit,
-            kAudioOutputUnitProperty_CurrentDevice,
-            kAudioUnitScope_Global,
-            0,
-            &deviceID,
-            UInt32(MemoryLayout<AudioDeviceID>.size)
-        )
-        guard status == noErr else {
-            throw CoreAudioInputDeviceError.couldNotSelectDevice(selected, status)
+    private static func setInputDevice(_ deviceID: AUAudioObjectID, on inputNode: AVAudioInputNode) throws {
+        if #available(macOS 27.0, *) {
+            try inputNode.withAUAudioUnit { audioUnit in
+                guard audioUnit.deviceID != deviceID else { return }
+                try audioUnit.setDeviceID(deviceID)
+            }
+        } else {
+            let audioUnit = inputNode.auAudioUnit
+            guard audioUnit.deviceID != deviceID else { return }
+            try audioUnit.setDeviceID(deviceID)
         }
-
-        return selected
     }
 
     static func preferredInputDevice() -> AudioInputCandidate? {

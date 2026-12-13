@@ -26,6 +26,7 @@ struct SayTypeCoreChecks {
         checkAudioInputSelectorFallsBackToDefaultPhysicalInput()
         checkAudioInputSelectorIgnoresOutputOnlyDevices()
         checkAudioInputSelectorUsesVirtualOnlyAsLastResort()
+        checkAudioInputSelectorActionUsesDefaultOrOverridesWithFallback()
         checkDomainVocabularyBilingualHintsAndPrompt()
         checkDomainVocabularyCJKAdjacentRewriteAndRegexCompilation()
         checkDictationModeAndQwen3ModelManifest()
@@ -246,6 +247,88 @@ struct SayTypeCoreChecks {
         ])
 
         expect(selected?.name == "Jump Desktop Microphone")
+    }
+
+    private static func checkAudioInputSelectorActionUsesDefaultOrOverridesWithFallback() {
+        let defaultBuiltIn = AudioInputCandidate(
+            id: 20,
+            name: "MacBook Air Microphone",
+            inputChannelCount: 1,
+            transport: .builtIn,
+            isDefault: true
+        )
+        let secondaryBuiltIn = AudioInputCandidate(
+            id: 10,
+            name: "Built-In Mic Array",
+            inputChannelCount: 1,
+            transport: .builtIn,
+            isDefault: false
+        )
+        let defaultAirPods = AudioInputCandidate(
+            id: 30,
+            name: "Matthew's AirPods",
+            inputChannelCount: 1,
+            transport: .bluetooth,
+            isDefault: true
+        )
+        let nonDefaultBuiltIn = AudioInputCandidate(
+            id: 40,
+            name: "MacBook Air Microphone",
+            inputChannelCount: 1,
+            transport: .builtIn,
+            isDefault: false
+        )
+        let usbMic = AudioInputCandidate(
+            id: 50,
+            name: "Desk USB Microphone",
+            inputChannelCount: 1,
+            transport: .usb,
+            isDefault: false
+        )
+        let outputOnly = AudioInputCandidate(
+            id: 60,
+            name: "MacBook Air Speakers",
+            inputChannelCount: 0,
+            transport: .builtIn,
+            isDefault: true
+        )
+
+        // Default built-in mic -> .useSystemDefault(builtIn)
+        expect(
+            AudioInputSelector.selectionAction(from: [defaultBuiltIn])
+                == .useSystemDefault(defaultBuiltIn)
+        )
+
+        // Built-in mic overriding default Bluetooth -> .overrideDevice(builtIn, fallbackDefault: airpods)
+        expect(
+            AudioInputSelector.selectionAction(from: [defaultAirPods, nonDefaultBuiltIn])
+                == .overrideDevice(nonDefaultBuiltIn, fallbackDefault: defaultAirPods)
+        )
+
+        // Non-default physical mic when no default exists -> .overrideDevice(usbMic, fallbackDefault: nil)
+        expect(
+            AudioInputSelector.selectionAction(from: [usbMic])
+                == .overrideDevice(usbMic, fallbackDefault: nil)
+        )
+
+        // Non-default physical mic when default device is output-only -> fallbackDefault is nil
+        expect(
+            AudioInputSelector.selectionAction(from: [outputOnly, usbMic])
+                == .overrideDevice(usbMic, fallbackDefault: nil)
+        )
+
+        // Equal-score tie prefers isDefault == true even with higher id
+        expect(
+            AudioInputSelector.preferredInput(from: [secondaryBuiltIn, defaultBuiltIn]) == defaultBuiltIn
+        )
+        expect(
+            AudioInputSelector.selectionAction(from: [secondaryBuiltIn, defaultBuiltIn])
+                == .useSystemDefault(defaultBuiltIn)
+        )
+
+        // Output-only / empty list -> nil
+        expect(AudioInputSelector.selectionAction(from: [outputOnly]) == nil)
+        expect(AudioInputSelector.selectionAction(from: []) == nil)
     }
 
     private static func checkDomainVocabularyBilingualHintsAndPrompt() {
