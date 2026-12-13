@@ -1,0 +1,43 @@
+name: Feature request
+description: Suggest an improvement or new capability for SayType
+labels:
+  - enhancement
+body:
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like to see?
+      description: Describe the feature or problem you're trying to solve.
+      placeholder: Tell us what you're trying to do and how SayType could help...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: chip
+    attributes:
+      label: Mac chip (optional)
+      description: Helps prioritize hardware support—some on-device speech features depend on Apple Silicon (Apple menu → About This Mac).
+      options:
+        - Apple Silicon (M1 / M2 / M3 / M4 / M5)
+        - Intel
+        - Not sure
+    validations:
+      required: false
+
+  - type: input
+    id: mac_details
+    attributes:
+      label: Mac model, memory, & macOS version (optional)
+      description: Helpful if hardware or OS version matters, or if you're open to testing builds (also in About This Mac).
+      placeholder: e.g. M3 MacBook Air (16 GB), macOS 26.2
+    validations:
+      required: false
+
+  - type: input
+    id: languages
+    attributes:
+      label: Languages or workflow (optional)
+      description: SayType chooses dictation language from your active macOS keyboard input source and pastes into the active app—share the languages, input sources, or apps this affects.
+      placeholder: e.g. English + Simplified Chinese (Pinyin), Slack, Notes
+    validations:
+      required: false

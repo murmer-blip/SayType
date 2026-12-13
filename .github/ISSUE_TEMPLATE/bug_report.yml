@@ -1,0 +1,61 @@
+name: Bug report
+description: Report something that isn't working in SayType
+labels:
+  - bug
+body:
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What happened?
+      description: Describe the issue, how to reproduce it, and what you expected to happen.
+      placeholder: Pressed Option+Space in Slack, spoke, and nothing pasted...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: chip
+    attributes:
+      label: Mac chip
+      description: Helps narrow down Apple Silicon vs. Intel behavior (Apple menu → About This Mac).
+      options:
+        - Apple Silicon (M1 / M2 / M3 / M4 / M5)
+        - Intel
+        - Not sure
+    validations:
+      required: true
+
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      description: Found in Apple menu → About This Mac.
+      placeholder: e.g. macOS 26.2
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: SayType version (optional)
+      description: Check Finder → SayType.app → Get Info (⌘I), or share the commit SHA if built from source.
+      placeholder: e.g. 0.2.0
+    validations:
+      required: false
+
+  - type: input
+    id: mac_details
+    attributes:
+      label: Mac model & memory (optional)
+      description: Helpful for performance or hardware-specific issues.
+      placeholder: e.g. M3 MacBook Air, 16 GB
+    validations:
+      required: false
+
+  - type: input
+    id: context
+    attributes:
+      label: Target app, language, or microphone (optional)
+      description: Share whichever applies—for example, if pasting failed in a specific app, with a keyboard input source, or on Bluetooth headphones.
+      placeholder: e.g. Slack, Simplified Chinese, AirPods Pro
+    validations:
+      required: false
