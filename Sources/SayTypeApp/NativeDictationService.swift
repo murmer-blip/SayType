@@ -24,7 +24,8 @@ enum DictationError: LocalizedError {
 }
 
 @MainActor
-final class NativeDictationService {
+final class NativeDictationService: DictationEngine {
+    var requiresSpeechAuthorization: Bool { true }
     private var engine: AVAudioEngine?
     private var analyzer: SpeechAnalyzer?
     private var transcriber: DictationTranscriber?
@@ -39,7 +40,8 @@ final class NativeDictationService {
         vocabulary.rewrite(assembler.text)
     }
 
-    func start(partial: @escaping (String) -> Void) async throws {
+    func start(partial: @escaping (String) -> Void, onError: @escaping (Error) -> Void) async throws {
+        _ = onError
         await cancel()
         partialHandler = partial
         assembler.reset()
@@ -51,8 +53,22 @@ final class NativeDictationService {
         try await ensureAssets(for: modules)
 
         let engine = AVAudioEngine()
+        var started = false
+        var tapInstalled = false
+        defer {
+            if !started {
+                if tapInstalled {
+                    engine.inputNode.removeTap(onBus: 0)
+                }
+                engine.stop()
+                engine.reset()
+            }
+        }
+
         let selectedInput = try CoreAudioInputDevice.applyPreferredInput(to: engine)
-        AppLog.write("selected input \(selectedInput.name) transport=\(selectedInput.transport.rawValue)")
+        AppLog.write(
+            "selected input \(selectedInput.name) transport=\(selectedInput.transport.rawValue) default=\(selectedInput.isDefault)"
+        )
 
         let input = engine.inputNode
         let naturalFormat = input.inputFormat(forBus: 0)
@@ -72,7 +88,12 @@ final class NativeDictationService {
 
         let analyzerInput = AnalyzerInputStream.make(bufferingNewest: 32)
         continuation = analyzerInput.continuation
-        let converter = PCMBufferConverter(inputFormat: naturalFormat, outputFormat: analyzerFormat)
+        guard let converter = PCMBufferConverter(inputFormat: naturalFormat, outputFormat: analyzerFormat) else {
+            throw DictationError.couldNotCreateBuffer
+        }
+
+        self.analyzer = analyzer
+        self.transcriber = transcriber
 
         resultsTask = Task { @MainActor [weak self, transcriber] in
             do {
@@ -94,16 +115,16 @@ final class NativeDictationService {
             format: naturalFormat,
             sink: AnalyzerInputSink(converter: converter, continuation: analyzerInput.continuation)
         )
+        tapInstalled = true
 
         try engine.start()
+        started = true
         self.engine = engine
-        self.analyzer = analyzer
-        self.transcriber = transcriber
     }
 
-    func stop() async throws -> String {
-        engine?.inputNode.removeTap(onBus: 0)
-        engine?.stop()
+    func stop(onLoadingModel: @escaping (Bool) -> Void) async throws -> String {
+        _ = onLoadingModel
+        teardownEngine()
         continuation?.finish()
 
         try await analyzer?.finalizeAndFinishThroughEndOfInput()
@@ -118,8 +139,7 @@ final class NativeDictationService {
     }
 
     func cancel() async {
-        engine?.inputNode.removeTap(onBus: 0)
-        engine?.stop()
+        teardownEngine()
         continuation?.finish()
         await analyzer?.cancelAndFinishNow()
         analysisTask?.cancel()
@@ -127,8 +147,16 @@ final class NativeDictationService {
         clearSession()
     }
 
+    private func teardownEngine() {
+        guard let engine else { return }
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        engine.reset()
+        self.engine = nil
+    }
+
     private func clearSession() {
-        engine = nil
+        teardownEngine()
         analyzer = nil
         transcriber = nil
         continuation = nil
@@ -219,99 +247,5 @@ private final class AnalyzerInputSink: @unchecked Sendable {
             return
         }
         continuation.yield(AnalyzerInput(buffer: prepared))
-    }
-}
-
-private final class PCMBufferConverter: @unchecked Sendable {
-    private let inputFormat: AVAudioFormat
-    private let outputFormat: AVAudioFormat
-    private let converter: AVAudioConverter?
-
-    init(inputFormat: AVAudioFormat, outputFormat: AVAudioFormat) {
-        self.inputFormat = inputFormat
-        self.outputFormat = outputFormat
-        converter = inputFormat.isSayTypeEquivalent(to: outputFormat) ? nil : AVAudioConverter(from: inputFormat, to: outputFormat)
-    }
-
-    func convert(_ input: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
-        guard let converter else {
-            return input.sayTypeCopy()
-        }
-
-        let ratio = outputFormat.sampleRate / max(inputFormat.sampleRate, 1)
-        let capacity = AVAudioFrameCount(Double(input.frameLength) * ratio) + 256
-        guard let output = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity) else {
-            return nil
-        }
-
-        let inputProvider = OneShotInputProvider(input)
-        var error: NSError?
-        let status = converter.convert(to: output, error: &error) { _, outStatus in
-            inputProvider.next(outStatus)
-        }
-
-        switch status {
-        case .haveData, .inputRanDry, .endOfStream:
-            return output.frameLength > 0 ? output : nil
-        case .error:
-            return nil
-        @unknown default:
-            return nil
-        }
-    }
-}
-
-private final class OneShotInputProvider: @unchecked Sendable {
-    private let lock = NSLock()
-    private var buffer: AVAudioPCMBuffer?
-
-    init(_ buffer: AVAudioPCMBuffer) {
-        self.buffer = buffer
-    }
-
-    func next(_ outStatus: UnsafeMutablePointer<AVAudioConverterInputStatus>) -> AVAudioBuffer? {
-        lock.lock()
-        defer { lock.unlock() }
-
-        guard let buffer else {
-            outStatus.pointee = .noDataNow
-            return nil
-        }
-
-        self.buffer = nil
-        outStatus.pointee = .haveData
-        return buffer
-    }
-}
-
-private extension AVAudioFormat {
-    func isSayTypeEquivalent(to other: AVAudioFormat) -> Bool {
-        sampleRate == other.sampleRate
-            && channelCount == other.channelCount
-            && commonFormat == other.commonFormat
-            && isInterleaved == other.isInterleaved
-    }
-}
-
-private extension AVAudioPCMBuffer {
-    func sayTypeCopy() -> AVAudioPCMBuffer? {
-        guard let copy = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameLength) else {
-            return nil
-        }
-        copy.frameLength = frameLength
-
-        let source = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: audioBufferList))
-        let destination = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
-        for index in 0..<source.count {
-            let sourceBuffer = source[index]
-            var destinationBuffer = destination[index]
-            guard let sourceData = sourceBuffer.mData, let destinationData = destinationBuffer.mData else {
-                continue
-            }
-            memcpy(destinationData, sourceData, Int(sourceBuffer.mDataByteSize))
-            destinationBuffer.mDataByteSize = sourceBuffer.mDataByteSize
-            destination[index] = destinationBuffer
-        }
-        return copy
     }
 }

@@ -6,16 +6,38 @@ final class StatusItemController: NSObject {
     var onToggle: (() -> Void)?
     var onRequestPermissions: (() -> Void)?
     var onShowWalkthrough: (() -> Void)?
+    #if SAYTYPE_MLX
+    var onSelectMode: ((DictationMode) -> Void)?
+    var onStartBilingualDownload: (() -> Void)?
+    var onCancelBilingualDownload: (() -> Void)?
+    var onRemoveBilingualModel: (() -> Void)?
+    var onBilingualModelMissing: (() -> Void)?
+    var isBilingualModelInstalledProvider: (() -> Bool)?
+    #endif
 
     private let statusItem: NSStatusItem
     private let menu = NSMenu()
     private let statusMenuItem = NSMenuItem(title: "SayType: Ready", action: nil, keyEquivalent: "")
     private let toggleMenuItem = NSMenuItem(title: "Toggle Dictation", action: #selector(toggle), keyEquivalent: "")
+    private let hotKeyMenuItem = NSMenuItem(title: SayTypeDefaults.hotKey.displayName, action: nil, keyEquivalent: "")
+    #if SAYTYPE_MLX
+    private let appleModeMenuItem = NSMenuItem(title: "Follow Keyboard (Apple)", action: #selector(selectAppleMode), keyEquivalent: "")
+    private let bilingualModeMenuItem = NSMenuItem(title: "Bilingual (English + 中文)", action: #selector(selectBilingualMode), keyEquivalent: "")
+    private let removeBilingualModelMenuItem = NSMenuItem(title: "Remove Bilingual Model (680 MB)…", action: #selector(removeBilingualModel), keyEquivalent: "")
+    #endif
     private let permissionMenuItem = NSMenuItem(title: "Request Permissions", action: #selector(requestPermissions), keyEquivalent: "")
     private let walkthroughLaunchItem = NSMenuItem(title: "Show Walkthrough on Launch", action: #selector(toggleWalkthroughOnLaunch), keyEquivalent: "")
     private let loginItem = NSMenuItem(title: "Start at Login", action: #selector(toggleLogin), keyEquivalent: "")
     private let iconConfiguration = NSImage.SymbolConfiguration(pointSize: 19, weight: .regular)
     private let iconSize = NSSize(width: 19, height: 19)
+
+    private var currentState: SayTypeState = .idle
+    #if SAYTYPE_MLX
+    private var currentMode: DictationMode = .default
+    private var downloadState: Qwen3ModelDownloader.DownloadState = .idle
+    private var isBilingualModelInstalled = false
+    private var isRemovingBilingualModel = false
+    #endif
 
     override init() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -25,6 +47,7 @@ final class StatusItemController: NSObject {
     }
 
     func render(_ state: SayTypeState) {
+        currentState = state
         guard let button = statusItem.button else { return }
         button.image = icon(for: state)
         button.imagePosition = .imageOnly
@@ -32,32 +55,108 @@ final class StatusItemController: NSObject {
         button.contentTintColor = tintColor(for: state)
         button.toolTip = "SayType: \(state.statusText)"
         statusMenuItem.title = "SayType: \(state.statusText)"
+        #if SAYTYPE_MLX
+        updateModeMenuItems()
+        #endif
     }
 
+    #if SAYTYPE_MLX
+    func setMode(_ mode: DictationMode) {
+        currentMode = mode
+        updateModeMenuItems()
+    }
+
+    func setDownloadState(_ state: Qwen3ModelDownloader.DownloadState) {
+        downloadState = state
+        updateModeMenuItems()
+    }
+
+    func setBilingualModelInstalled(_ installed: Bool) {
+        isBilingualModelInstalled = installed
+        updateModeMenuItems()
+    }
+
+    func setRemovingBilingualModel(_ removing: Bool) {
+        isRemovingBilingualModel = removing
+        updateModeMenuItems()
+    }
+
+    func showError(title: String, message: String) {
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        _ = alert.runModal()
+    }
+    #endif
+
     private func configureMenu() {
+        menu.autoenablesItems = false
+        menu.delegate = self
+
         statusMenuItem.isEnabled = false
+        hotKeyMenuItem.isEnabled = false
+
         toggleMenuItem.target = self
         permissionMenuItem.target = self
         walkthroughLaunchItem.target = self
         loginItem.target = self
-        menu.delegate = self
 
         menu.addItem(statusMenuItem)
         menu.addItem(NSMenuItem.separator())
         menu.addItem(toggleMenuItem)
-        menu.addItem(NSMenuItem(title: SayTypeDefaults.hotKey.displayName, action: nil, keyEquivalent: ""))
-        menu.addItem(permissionMenuItem)
+        menu.addItem(hotKeyMenuItem)
         menu.addItem(NSMenuItem.separator())
+        #if SAYTYPE_MLX
+        appleModeMenuItem.target = self
+        bilingualModeMenuItem.target = self
+        removeBilingualModelMenuItem.target = self
+        menu.addItem(appleModeMenuItem)
+        menu.addItem(bilingualModeMenuItem)
+        menu.addItem(removeBilingualModelMenuItem)
+        menu.addItem(NSMenuItem.separator())
+        #endif
+        menu.addItem(permissionMenuItem)
         let guideItem = NSMenuItem(title: "Quick Walkthrough…", action: #selector(showWalkthrough), keyEquivalent: "")
         guideItem.target = self
         menu.addItem(guideItem)
         menu.addItem(walkthroughLaunchItem)
         menu.addItem(loginItem)
         menu.addItem(NSMenuItem.separator())
-        menu.addItem(NSMenuItem(title: "Quit SayType", action: #selector(quit), keyEquivalent: "q"))
-        menu.items.last?.target = self
+        let quitItem = NSMenuItem(title: "Quit SayType", action: #selector(quit), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        #if SAYTYPE_MLX
+        updateModeMenuItems()
+        #endif
         statusItem.menu = menu
     }
+
+    #if SAYTYPE_MLX
+    private func updateModeMenuItems() {
+        let canSwitch = !currentState.isBusy && !isRemovingBilingualModel
+        appleModeMenuItem.state = currentMode == .appleFollowKeyboard ? .on : .off
+        appleModeMenuItem.isEnabled = canSwitch
+
+        if case let .downloading(fraction) = downloadState {
+            let percent = Int((min(max(fraction, 0), 1) * 100).rounded())
+            bilingualModeMenuItem.title = "Cancel Bilingual Download (\(percent)%)"
+            bilingualModeMenuItem.state = .off
+            bilingualModeMenuItem.isEnabled = canSwitch
+            removeBilingualModelMenuItem.isHidden = true
+            removeBilingualModelMenuItem.isEnabled = false
+        } else {
+            bilingualModeMenuItem.title = "Bilingual (English + 中文)"
+            bilingualModeMenuItem.state = currentMode == .bilingual ? .on : .off
+            bilingualModeMenuItem.isEnabled = canSwitch
+            removeBilingualModelMenuItem.isHidden = !isBilingualModelInstalled
+            removeBilingualModelMenuItem.isEnabled = isBilingualModelInstalled && canSwitch
+        }
+    }
+    #endif
 
     private func icon(for state: SayTypeState) -> NSImage? {
         let symbolName: String
@@ -66,7 +165,7 @@ final class StatusItemController: NSObject {
             symbolName = "waveform.circle.fill"
         case .hotkeyReceived:
             symbolName = "bolt.circle.fill"
-        case .preparing:
+        case .preparing, .loadingModel:
             symbolName = "arrow.triangle.2.circlepath.circle.fill"
         case .recording:
             symbolName = "mic.circle.fill"
@@ -98,7 +197,7 @@ final class StatusItemController: NSObject {
             nil
         case .hotkeyReceived, .preparing, .recording:
             .systemOrange
-        case .transcribing:
+        case .loadingModel, .transcribing:
             .systemBlue
         case .pasting:
             .systemPurple
@@ -112,6 +211,63 @@ final class StatusItemController: NSObject {
     @objc private func toggle() {
         onToggle?()
     }
+
+    #if SAYTYPE_MLX
+    @objc private func selectAppleMode() {
+        guard !currentState.isBusy, !isRemovingBilingualModel else { return }
+        onSelectMode?(.appleFollowKeyboard)
+    }
+
+    @objc private func selectBilingualMode() {
+        guard !currentState.isBusy, !isRemovingBilingualModel else { return }
+
+        if case .downloading = downloadState {
+            NSApp.activate()
+            let alert = NSAlert()
+            alert.messageText = "Cancel Bilingual model download?"
+            alert.informativeText = "Downloaded progress will be discarded."
+            alert.addButton(withTitle: "Cancel Download")
+            alert.addButton(withTitle: "Keep Downloading")
+            if alert.runModal() == .alertFirstButtonReturn {
+                onCancelBilingualDownload?()
+            }
+            return
+        }
+
+        if let provider = isBilingualModelInstalledProvider {
+            isBilingualModelInstalled = provider()
+        }
+        if isBilingualModelInstalled {
+            onSelectMode?(.bilingual)
+            return
+        }
+
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.messageText = "Download Bilingual speech model?"
+        alert.informativeText = "Downloads the ~680 MB on-device English + 中文 model from Hugging Face (may not work from mainland China)."
+        alert.addButton(withTitle: "Download")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            onStartBilingualDownload?()
+        }
+    }
+
+    @objc private func removeBilingualModel() {
+        guard !currentState.isBusy, !isRemovingBilingualModel else { return }
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.messageText = "Remove Bilingual speech model?"
+        alert.informativeText = currentMode == .bilingual
+            ? "Switches back to Follow Keyboard and frees ~680 MB."
+            : "Frees ~680 MB of disk space. You can download it again later."
+        alert.addButton(withTitle: "Remove")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            onRemoveBilingualModel?()
+        }
+    }
+    #endif
 
     @objc private func requestPermissions() {
         onRequestPermissions?()
@@ -131,6 +287,7 @@ final class StatusItemController: NSObject {
         do {
             try LoginItemController.setEnabled(!LoginItemController.isEnabled)
         } catch {
+            NSApp.activate()
             let alert = NSAlert()
             alert.messageText = "Couldn’t change Start at Login"
             alert.informativeText = error.localizedDescription
@@ -143,6 +300,15 @@ final class StatusItemController: NSObject {
 
 extension StatusItemController: NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
+        #if SAYTYPE_MLX
+        if let provider = isBilingualModelInstalledProvider {
+            isBilingualModelInstalled = provider()
+            if !isBilingualModelInstalled {
+                onBilingualModelMissing?()
+            }
+        }
+        updateModeMenuItems()
+        #endif
         walkthroughLaunchItem.state = UserDefaults.standard.bool(forKey: WalkthroughPreferences.showOnLaunchKey) ? .on : .off
         loginItem.state = LoginItemController.isEnabled ? .on : .off
         loginItem.title = LoginItemController.requiresApproval ? "Start at Login — Allow in Settings…" : "Start at Login"

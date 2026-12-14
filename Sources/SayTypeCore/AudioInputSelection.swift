@@ -34,6 +34,11 @@ public struct AudioInputCandidate: Equatable, Sendable {
     }
 }
 
+public enum AudioInputDeviceAction: Equatable, Sendable {
+    case useSystemDefault(AudioInputCandidate)
+    case overrideDevice(AudioInputCandidate, fallbackDefault: AudioInputCandidate?)
+}
+
 public enum AudioInputSelector {
     public static func preferredInput(from candidates: [AudioInputCandidate]) -> AudioInputCandidate? {
         candidates
@@ -44,8 +49,22 @@ public enum AudioInputSelector {
                 if lhsScore != rhsScore {
                     return lhsScore < rhsScore
                 }
+                if lhs.isDefault != rhs.isDefault {
+                    return lhs.isDefault
+                }
                 return lhs.id < rhs.id
             }
+    }
+
+    public static func selectionAction(from candidates: [AudioInputCandidate]) -> AudioInputDeviceAction? {
+        guard let selected = preferredInput(from: candidates) else {
+            return nil
+        }
+        if selected.isDefault {
+            return .useSystemDefault(selected)
+        }
+        let fallbackDefault = candidates.first(where: { $0.isDefault && $0.inputChannelCount > 0 })
+        return .overrideDevice(selected, fallbackDefault: fallbackDefault)
     }
 
     private static func score(_ candidate: AudioInputCandidate) -> Int {

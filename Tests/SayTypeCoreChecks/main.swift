@@ -26,6 +26,14 @@ struct SayTypeCoreChecks {
         checkAudioInputSelectorFallsBackToDefaultPhysicalInput()
         checkAudioInputSelectorIgnoresOutputOnlyDevices()
         checkAudioInputSelectorUsesVirtualOnlyAsLastResort()
+        checkAudioInputSelectorActionUsesDefaultOrOverridesWithFallback()
+        checkDomainVocabularyBilingualHintsAndPrompt()
+        checkDomainVocabularyCJKAdjacentRewriteAndRegexCompilation()
+        checkDictationModeAndQwen3ModelManifest()
+        checkCompactEmojiCatalog()
+        checkSpokenCommandFormatter()
+        checkBilingualTranscriptPostProcessor()
+        checkQwen3DecodingGuard()
         print("SayTypeCoreChecks: all checks passed")
     }
 
@@ -131,6 +139,8 @@ struct SayTypeCoreChecks {
         expect(SayTypeState.hotkeyReceived.isBusy)
         expect(SayTypeState.recording(partialText: "").statusText == "Recording")
         expect(SayTypeState.recording(partialText: "hello").statusText == "Recording: hello")
+        expect(SayTypeState.loadingModel.statusText == "Loading model…")
+        expect(SayTypeState.loadingModel.isBusy)
         expect(!SayTypeState.finished(text: "done").isBusy)
     }
 
@@ -149,6 +159,7 @@ struct SayTypeCoreChecks {
     private static func checkBusyToggleStatesIgnoreRepeatedToggle() {
         expect(SayTypeState.hotkeyReceived.toggleAction(fromHotKey: true) == .ignore)
         expect(SayTypeState.preparing.toggleAction(fromHotKey: true) == .ignore)
+        expect(SayTypeState.loadingModel.toggleAction(fromHotKey: true) == .ignore)
         expect(SayTypeState.transcribing(partialText: "").toggleAction(fromHotKey: true) == .ignore)
         expect(SayTypeState.pasting(text: "hello").toggleAction(fromHotKey: true) == .ignore)
     }
@@ -237,6 +248,418 @@ struct SayTypeCoreChecks {
         ])
 
         expect(selected?.name == "Jump Desktop Microphone")
+    }
+
+    private static func checkAudioInputSelectorActionUsesDefaultOrOverridesWithFallback() {
+        let defaultBuiltIn = AudioInputCandidate(
+            id: 20,
+            name: "MacBook Air Microphone",
+            inputChannelCount: 1,
+            transport: .builtIn,
+            isDefault: true
+        )
+        let secondaryBuiltIn = AudioInputCandidate(
+            id: 10,
+            name: "Built-In Mic Array",
+            inputChannelCount: 1,
+            transport: .builtIn,
+            isDefault: false
+        )
+        let defaultAirPods = AudioInputCandidate(
+            id: 30,
+            name: "Matthew's AirPods",
+            inputChannelCount: 1,
+            transport: .bluetooth,
+            isDefault: true
+        )
+        let nonDefaultBuiltIn = AudioInputCandidate(
+            id: 40,
+            name: "MacBook Air Microphone",
+            inputChannelCount: 1,
+            transport: .builtIn,
+            isDefault: false
+        )
+        let usbMic = AudioInputCandidate(
+            id: 50,
+            name: "Desk USB Microphone",
+            inputChannelCount: 1,
+            transport: .usb,
+            isDefault: false
+        )
+        let outputOnly = AudioInputCandidate(
+            id: 60,
+            name: "MacBook Air Speakers",
+            inputChannelCount: 0,
+            transport: .builtIn,
+            isDefault: true
+        )
+
+        // Default built-in mic -> .useSystemDefault(builtIn)
+        expect(
+            AudioInputSelector.selectionAction(from: [defaultBuiltIn])
+                == .useSystemDefault(defaultBuiltIn)
+        )
+
+        // Built-in mic overriding default Bluetooth -> .overrideDevice(builtIn, fallbackDefault: airpods)
+        expect(
+            AudioInputSelector.selectionAction(from: [defaultAirPods, nonDefaultBuiltIn])
+                == .overrideDevice(nonDefaultBuiltIn, fallbackDefault: defaultAirPods)
+        )
+
+        // Non-default physical mic when no default exists -> .overrideDevice(usbMic, fallbackDefault: nil)
+        expect(
+            AudioInputSelector.selectionAction(from: [usbMic])
+                == .overrideDevice(usbMic, fallbackDefault: nil)
+        )
+
+        // Non-default physical mic when default device is output-only -> fallbackDefault is nil
+        expect(
+            AudioInputSelector.selectionAction(from: [outputOnly, usbMic])
+                == .overrideDevice(usbMic, fallbackDefault: nil)
+        )
+
+        // Equal-score tie prefers isDefault == true even with higher id
+        expect(
+            AudioInputSelector.preferredInput(from: [secondaryBuiltIn, defaultBuiltIn]) == defaultBuiltIn
+        )
+        expect(
+            AudioInputSelector.selectionAction(from: [secondaryBuiltIn, defaultBuiltIn])
+                == .useSystemDefault(defaultBuiltIn)
+        )
+
+        // Output-only / empty list -> nil
+        expect(AudioInputSelector.selectionAction(from: [outputOnly]) == nil)
+        expect(AudioInputSelector.selectionAction(from: []) == nil)
+    }
+
+    private static func checkDomainVocabularyBilingualHintsAndPrompt() {
+        expect(DomainVocabulary.maximumRecognitionHints == 100)
+        expect(DomainVocabulary.maximumBilingualPromptHints == 30)
+
+        let terms = (1...35).map { index in
+            DomainVocabulary.Term(
+                text: "  Term\(index)  ",
+                hints: ["phonetic alias \(index)", "misspelled \(index)"],
+                replacements: ["term \(index)"]
+            )
+        }
+        let duplicatedTerms = [
+            DomainVocabulary.Term(text: "SayType", hints: ["say tight", "say type"]),
+            DomainVocabulary.Term(text: "saytype", hints: ["duplicate canonical"]),
+            DomainVocabulary.Term(text: "   ", hints: ["blank term"]),
+        ] + terms
+        let vocabulary = DomainVocabulary(terms: duplicatedTerms)
+
+        let bilingualHints = vocabulary.bilingualPromptHints
+        expect(bilingualHints.count == 30)
+        expect(bilingualHints.first == "SayType")
+        expect(bilingualHints[1] == "Term1")
+        expect(bilingualHints.last == "Term29")
+        expect(!bilingualHints.contains(where: { $0.contains("phonetic") || $0.contains("say tight") }))
+
+        let empty = DomainVocabulary()
+        expect(empty.bilingualPromptHints.isEmpty)
+        expect(empty.bilingualContextPrompt() == "")
+
+        let small = DomainVocabulary(terms: [
+            .init(text: "SayType", hints: ["say tight"]),
+            .init(text: "Qwen3", hints: ["chwen three"]),
+        ])
+        expect(small.bilingualContextPrompt() == "SayType, Qwen3")
+    }
+
+    private static func checkDomainVocabularyCJKAdjacentRewriteAndRegexCompilation() {
+        for phrase in ["say type", "a b c", "苹果电脑", "AI助手", "微软Word", "ひらがな", "カタカナ", "c++"] {
+            guard let pattern = DomainVocabulary.replacementRegexPattern(for: phrase) else {
+                expect(false)
+                return
+            }
+            let compiled = try? NSRegularExpression(pattern: pattern)
+            expect(compiled != nil)
+        }
+        expect(DomainVocabulary.replacementRegexPattern(for: "测") == nil)
+        expect(DomainVocabulary.replacementRegexPattern(for: " あ ") == nil)
+        expect(DomainVocabulary.replacementRegexPattern(for: "   ") == nil)
+
+        let vocabulary = DomainVocabulary(terms: [
+            .init(text: "SayType", replacements: ["say type"]),
+            .init(text: "Mac", replacements: ["苹果电脑"]),
+            .init(text: "Claude", replacements: ["AI助手"]),
+            .init(text: "Microsoft Word", replacements: ["微软Word"]),
+            .init(text: "ShouldNeverApply", replacements: ["测"]),
+        ])
+
+        expect(vocabulary.rewrite("我用say type写代码") == "我用SayType写代码")
+        expect(vocabulary.rewrite("これはsay typeです") == "これはSayTypeです")
+        expect(vocabulary.rewrite("テストsay typeテスト") == "テストSayTypeテスト")
+        expect(vocabulary.rewrite("presay type") == "presay type")
+        expect(vocabulary.rewrite("say types") == "say types")
+        expect(vocabulary.rewrite("我的苹果电脑很好用") == "我的Mac很好用")
+        expect(vocabulary.rewrite("用AI助手写代码") == "用Claude写代码")
+        expect(vocabulary.rewrite("myAI助手") == "myAI助手")
+        expect(vocabulary.rewrite("用微软Word写文档") == "用Microsoft Word写文档")
+        expect(vocabulary.rewrite("用微软Words") == "用微软Words")
+        expect(vocabulary.rewrite("测试一下测") == "测试一下测")
+    }
+
+    private static func checkDictationModeAndQwen3ModelManifest() {
+        expect(DictationMode.default == .appleFollowKeyboard)
+        expect(DictationMode.allCases == [.appleFollowKeyboard, .bilingual])
+
+        let suiteName = "com.saytype.checks.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        expect(DictationModePreferences.current(in: defaults) == .appleFollowKeyboard)
+        DictationModePreferences.set(.bilingual, in: defaults)
+        expect(DictationModePreferences.current(in: defaults) == .bilingual)
+        defaults.set("invalid-mode", forKey: DictationModePreferences.modeKey)
+        expect(DictationModePreferences.current(in: defaults) == .appleFollowKeyboard)
+
+        expect(Qwen3ModelManifest.pinnedCommit == "313d850181767edf09f00a9c289becca70e58cd0")
+        expect(Qwen3ModelManifest.files.count == 5)
+        expect(Qwen3ModelManifest.files.reduce(Int64(0)) { $0 + $1.expectedBytes } == Qwen3ModelManifest.totalBytes)
+        expect(Qwen3ModelManifest.totalBytes == 712_705_305)
+        expect(Qwen3ModelManifest.minimumFreeDiskBytes == 1_500_000_000)
+        for spec in Qwen3ModelManifest.files {
+            expect(spec.sha256.count == 64)
+            expect(spec.sha256.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) })
+        }
+
+        expect(
+            Qwen3ModelManifest.fileURL(for: Qwen3ModelManifest.files[0]).absoluteString
+                == "\(Qwen3ModelManifest.defaultBaseURLString)/config.json"
+        )
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("saytype-manifest-\(UUID().uuidString)", isDirectory: true)
+        let modelDir = Qwen3ModelManifest.modelDirectory(in: tempDir)
+        let stagingDir = Qwen3ModelManifest.stagingDirectory(in: tempDir)
+        expect(modelDir.lastPathComponent == Qwen3ModelManifest.modelDirectoryName)
+        expect(stagingDir.lastPathComponent == Qwen3ModelManifest.stagingDirectoryName)
+        try! FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        expect(!Qwen3ModelManifest.isModelInstalled(at: modelDir))
+        for spec in Qwen3ModelManifest.files {
+            let fileURL = modelDir.appendingPathComponent(spec.filename, isDirectory: false)
+            FileManager.default.createFile(atPath: fileURL.path, contents: nil)
+            let handle = try! FileHandle(forWritingTo: fileURL)
+            try! handle.truncate(atOffset: UInt64(spec.expectedBytes))
+            try! handle.close()
+        }
+        expect(Qwen3ModelManifest.isModelInstalled(at: modelDir))
+
+        let configURL = modelDir.appendingPathComponent("config.json", isDirectory: false)
+        try! Data([0x7B, 0x7D]).write(to: configURL)
+        expect(!Qwen3ModelManifest.isModelInstalled(at: modelDir))
+    }
+
+    private static func checkCompactEmojiCatalog() {
+        expect(CompactEmojiCatalog.emojiCount >= 260)
+
+        // README examples
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "Taiwan emoji") == "🇹🇼")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "Taiwanese flag emoji") == "🇹🇼")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "smiley emoji") == "😊")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "smiling emoji") == "🙂")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "laughing emoji") == "😆")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "face with tears of joy emoji") == "😂")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "thumbs up emoji") == "👍")
+
+        // Expanded everyday categories (faces, gestures, animals, food, activities, flags)
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "hugging emoji") == "🤗")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "heart hands emoji") == "🫶")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "chef's kiss emoji") == "🤌")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "chef’s kiss emoji") == "🤌")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "awkward emoji") == "😬")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "fox emoji") == "🦊")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "whale emoji") == "🐳")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "hotpot emoji") == "🍲")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "hot pot emoji") == "🍲")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "money bag emoji") == "💰")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "soccer emoji") == "⚽")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "american football emoji") == "🏈")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "weight lifting emoji") == "🏋️")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "red flag emoji") == "🚩")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "Argentina flag emoji") == "🇦🇷")
+
+        // Longest-suffix window (1-5 words), case-insensitivity, hyphens, plural trigger
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "I sent a face with tears of joy emoji.") == "I sent a 😂.")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "THUMBS-UP EMOJIS.") == "👍")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "Send a thumbs up emoji.") == "Send a 👍.")
+
+        // Standalone clause consumes auto-inserted trailing . / 。, never ! / ? / ...
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "Sounds great! Thumbs up emoji. New line.") == "Sounds great! 👍 New line.")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "Thumbs up emoji!") == "👍!")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "Thumbs up emoji...") == "👍...")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "Sounds great! Thumbs up emoji. Fire emoji.") == "Sounds great! 👍 🔥")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "Line 1\r\nThumbs up emoji.\r\nLine 2") == "Line 1\r\n👍\r\nLine 2")
+
+        // Chinese aliases & triggers
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "太棒了！点赞表情。") == "太棒了！👍")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "大拇指表情符号。") == "👍")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "笑哭表情") == "😂")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "开心表情符号") == "😊")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "爱心表情") == "❤️")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "加油火焰表情") == "加油🔥")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "火箭表情") == "🚀")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "小狗表情") == "🐶")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "中国龙表情") == "🐉")
+
+        // Prose, compound CJK nouns & unknown phrases remain untouched
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "I like using emoji in messages.") == "I like using emoji in messages.")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "Stop writing emojis in commit messages.") == "Stop writing emojis in commit messages.")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "Send us emoji.") == "Send us emoji.")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "We should emojify this.") == "We should emojify this.")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "热狗表情") == "热狗表情")
+        expect(CompactEmojiCatalog.replaceEmojiCommands(in: "恐龙表情") == "恐龙表情")
+    }
+
+    private static func checkSpokenCommandFormatter() {
+        // Ordinary prose must NEVER be corrupted
+        for prose in [
+            "add a new line of code",
+            "press the tab key",
+            "came to a full stop",
+            "a question mark over the launch",
+            "这里需要换行",
+            "这里需要换行。",
+            "部分号码",
+            "We should add a new line.",
+            "New line of code.",
+            "He said \"new line\"",
+            "(new line)",
+        ] {
+            expect(SpokenCommandFormatter.format(prose) == prose)
+        }
+
+        // Whitespace commands
+        expect(SpokenCommandFormatter.format("First. New line. Second.") == "First.\nSecond.")
+        expect(SpokenCommandFormatter.format("First, newline, second.") == "First\nsecond.")
+        expect(SpokenCommandFormatter.format("First. Next line. Second.") == "First.\nSecond.")
+        expect(SpokenCommandFormatter.format("第一句。换行。第二句。") == "第一句。\n第二句。")
+        expect(SpokenCommandFormatter.format("First. New paragraph. Second.") == "First.\n\nSecond.")
+        expect(SpokenCommandFormatter.format("First. Next paragraph. Second.") == "First.\n\nSecond.")
+        expect(SpokenCommandFormatter.format("第一段。另起一段。第二段。") == "第一段。\n\n第二段。")
+        expect(SpokenCommandFormatter.format("第一段。新段落。第二段。") == "第一段。\n\n第二段。")
+        expect(SpokenCommandFormatter.format("Col A, tab key, Col B") == "Col A\tCol B")
+
+        // Punctuation commands (English & full-width after CJK)
+        expect(SpokenCommandFormatter.format("Are you ready, question mark.") == "Are you ready?")
+        expect(SpokenCommandFormatter.format("你好，问号。") == "你好？")
+        expect(SpokenCommandFormatter.format("Watch out, exclamation mark.") == "Watch out!")
+        expect(SpokenCommandFormatter.format("Watch out, exclamation point.") == "Watch out!")
+        expect(SpokenCommandFormatter.format("太棒了，感叹号。") == "太棒了！")
+        expect(SpokenCommandFormatter.format("First, semicolon, second.") == "First; second.")
+        expect(SpokenCommandFormatter.format("第一项，分号，第二项。") == "第一项；第二项。")
+        expect(SpokenCommandFormatter.format("Wait, ellipsis, let me check.") == "Wait... let me check.")
+        expect(SpokenCommandFormatter.format("等等，省略号，我看看。") == "等等……我看看。")
+        expect(SpokenCommandFormatter.format("Done, full stop.") == "Done.")
+        expect(SpokenCommandFormatter.format("你好，full stop。") == "你好。")
+        expect(SpokenCommandFormatter.format("Items, open parenthesis, a and b, close parenthesis, are ready.") == "Items (a and b) are ready.")
+        expect(SpokenCommandFormatter.format("测试，左括号，内容，右括号。") == "测试（内容）")
+        expect(SpokenCommandFormatter.format("左括号，测试，右括号。") == "（测试）")
+        expect(SpokenCommandFormatter.format("第一句。左括号，注释，右括号。") == "第一句。（注释）")
+        expect(SpokenCommandFormatter.format("预算，左括号，100，右括号。") == "预算（100）")
+        expect(SpokenCommandFormatter.format("测试，左括号，API，右括号。") == "测试（API）")
+        expect(SpokenCommandFormatter.format("Test, open parenthesis, 中文, close parenthesis.") == "Test (中文)")
+        expect(SpokenCommandFormatter.format("测试，左括号，内容，右括号，问号。") == "测试（内容）？")
+        expect(SpokenCommandFormatter.format("测试，左括号，内容，右括号，question mark.") == "测试（内容）？")
+        expect(SpokenCommandFormatter.format("Test, open parenthesis, a, open parenthesis, 中文, close parenthesis, close parenthesis.") == "Test (a (中文))")
+        expect(SpokenCommandFormatter.format("Index, open bracket, 0, close bracket.") == "Index [0]")
+        expect(SpokenCommandFormatter.format("He said, open quote, hello, close quote.") == "He said \"hello\"")
+
+        // Duplicate punctuation collapse, spaced trailing punctuation, CRLF boundaries & chained commands
+        expect(SpokenCommandFormatter.format("? Question mark.") == "?")
+        expect(SpokenCommandFormatter.format("Are you ready? Question mark.") == "Are you ready?")
+        expect(SpokenCommandFormatter.format("Are you ready, question mark?") == "Are you ready?")
+        expect(SpokenCommandFormatter.format("Are you ready, question mark ?") == "Are you ready?")
+        expect(SpokenCommandFormatter.format("Are you ready, question mark . Next.") == "Are you ready? Next.")
+        expect(SpokenCommandFormatter.format("Are you ready, question mark   \nNext.") == "Are you ready?   \nNext.")
+        expect(SpokenCommandFormatter.format("First. New line . Second.") == "First.\nSecond.")
+        expect(SpokenCommandFormatter.format("Line 1\r\nOpen parenthesis, a, close parenthesis.") == "Line 1\r\n(a)")
+        expect(SpokenCommandFormatter.format("First. New line\r\nSecond.") == "First.\n\r\nSecond.")
+        expect(SpokenCommandFormatter.format("你好？问号。") == "你好？")
+        expect(SpokenCommandFormatter.format("Wow! Exclamation mark.") == "Wow!")
+        expect(SpokenCommandFormatter.format("Wait... Ellipsis.") == "Wait...")
+        expect(SpokenCommandFormatter.format("Done. Full stop.") == "Done.")
+        expect(SpokenCommandFormatter.format("First. Question mark. New line. Second.") == "First?\nSecond.")
+        expect(SpokenCommandFormatter.format("Hello, open parenthesis, world, close parenthesis. New line. Next.") == "Hello (world)\nNext.")
+        expect(SpokenCommandFormatter.format("Sounds great! 👍 New line. Next.") == "Sounds great! 👍\nNext.")
+        expect(SpokenCommandFormatter.format("Flag 🇹🇼 New line. Heart ❤️ New line. Done.") == "Flag 🇹🇼\nHeart ❤️\nDone.")
+    }
+
+    private static func checkBilingualTranscriptPostProcessor() {
+        let emptyVocab = DomainVocabulary()
+
+        // Exact real Qwen3 output from design doc
+        expect(
+            BilingualTranscriptPostProcessor.process(
+                "Sounds great! Thumbs up emoji. New line. I will send the updated slides before five.",
+                vocabulary: emptyVocab
+            ) == "Sounds great! 👍\nI will send the updated slides before five."
+        )
+
+        // End-to-end with vocabulary rewrite applied last
+        let vocabulary = DomainVocabulary(terms: [
+            .init(text: "SayType", replacements: ["say type"]),
+        ])
+        expect(
+            BilingualTranscriptPostProcessor.process(
+                "我用say type写代码，点赞表情。换行。继续。",
+                vocabulary: vocabulary
+            ) == "我用SayType写代码，👍\n继续。"
+        )
+        expect(BilingualTranscriptPostProcessor.process("", vocabulary: vocabulary) == "")
+    }
+
+    private static func checkQwen3DecodingGuard() {
+        // Duration-scaled maxTokens: conservative floor, linear scaling, ceiling, warmup, and extreme doubles
+        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 0.5) == 64)
+        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 1.0) == 64)
+        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 6.0) == 128)
+        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 30.0) == 512)
+        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 60.0) == 512)
+        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 1.0, ceiling: 8) == 8)
+        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 5.0, ceiling: 0) == 0)
+        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 5.0, ceiling: -5) == 0)
+        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: -2.0) == 64)
+        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: .nan) == 64)
+        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: .infinity) == 64)
+        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: -.infinity) == 64)
+        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 1e20) == 512)
+        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: .greatestFiniteMagnitude) == 512)
+
+        // Normal speech / unformatted multi-zero numbers (e.g. 1000000000 -> 9 zeros) must NOT trigger
+        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: []) == nil)
+        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: [1, 2, 3, 4, 5]) == nil)
+        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: [10] + Array(repeating: 42, count: 9)) == nil)
+        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: [1, 2, 100, 200, 100, 200, 100, 200, 100, 200]) == nil)
+
+        // Single-token runaway loop (10 consecutive identical tokens) -> keep prefix + 1 copy
+        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: [10, 20] + Array(repeating: 42, count: 10)) == 3)
+
+        // Zero-prefix loop (baseStart == 0)
+        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: Array(repeating: [11, 22], count: 5).flatMap { $0 }) == 2)
+
+        // Multi-token runaway loop (e.g. ", finally" repeated 5x after prefix) -> keep prefix + 1 copy
+        let prefix = [1, 2, 3, 4, 5]
+        let bigramLoop = prefix + Array(repeating: [11, 22], count: 5).flatMap { $0 }
+        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: bigramLoop) == prefix.count + 2)
+
+        // maxPatternPeriod boundary: period 12 triggers, period 13 does not
+        let period12 = Array(1...12)
+        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: Array(repeating: period12, count: 5).flatMap { $0 }) == 12)
+        let period13 = Array(1...13)
+        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: Array(repeating: period13, count: 5).flatMap { $0 }) == nil)
+
+        // Pattern interrupted by a new token at the end must NOT trigger
+        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: bigramLoop + [999]) == nil)
+
+        // Large caller-supplied repeat thresholds must not overflow or let period>=2 bypass singleTokenMinRepeats
+        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: bigramLoop, singleTokenMinRepeats: .max, multiTokenMinRepeats: .max) == nil)
+        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: Array(repeating: 42, count: 10), singleTokenMinRepeats: 12) == nil)
+        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: [1] + Array(repeating: 0, count: 8), multiTokenMinRepeats: 4) == nil)
     }
 
     private static func expect(_ condition: @autoclosure () -> Bool, file: StaticString = #file, line: UInt = #line) {

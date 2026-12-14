@@ -4,7 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-swift run SayTypeCoreChecks
+swift build --target SayTypeCoreChecks
+"$(swift build --show-bin-path)/SayTypeCoreChecks"
 
 PASTE_CHECK_DIR="$(mktemp -d)"
 trap 'rm -rf "$PASTE_CHECK_DIR"' EXIT
@@ -16,9 +17,7 @@ swiftc -swift-version 6 -parse-as-library \
 "$PASTE_CHECK_DIR/SayTypePasteChecks"
 
 swiftc -swift-version 6 -emit-library -static -emit-module -module-name SayTypeCore \
-  Sources/SayTypeCore/DomainVocabulary.swift \
-  Sources/SayTypeCore/TranscriptAssembler.swift \
-  Sources/SayTypeCore/WalkthroughPreferences.swift \
+  Sources/SayTypeCore/*.swift \
   -emit-module-path "$PASTE_CHECK_DIR/SayTypeCore.swiftmodule" \
   -o "$PASTE_CHECK_DIR/libSayTypeCore.a"
 swiftc -swift-version 6 -parse-as-library \

@@ -2,6 +2,38 @@
 
 import PackageDescription
 
+let enableMLX: Bool
+if let override = Context.environment["SAYTYPE_DISABLE_MLX"] {
+    enableMLX = override != "1"
+} else {
+    #if arch(arm64)
+    enableMLX = true
+    #else
+    enableMLX = false
+    #endif
+}
+
+var appDependencies: [Target.Dependency] = ["SayTypeCore"]
+var appSwiftSettings: [SwiftSetting] = []
+var extraTargets: [Target] = []
+
+if enableMLX {
+    appDependencies.append("SayTypeQwenASR")
+    appSwiftSettings.append(.define("SAYTYPE_MLX"))
+    extraTargets.append(
+        .target(
+            name: "SayTypeQwenASR",
+            dependencies: [
+                "SayTypeCore",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+                .product(name: "MLXFast", package: "mlx-swift"),
+                .product(name: "MLXFFT", package: "mlx-swift"),
+            ]
+        )
+    )
+}
+
 let package = Package(
     name: "SayType",
     platforms: [
@@ -11,11 +43,15 @@ let package = Package(
         .library(name: "SayTypeCore", targets: ["SayTypeCore"]),
         .executable(name: "SayType", targets: ["SayTypeApp"]),
     ],
+    dependencies: [
+        .package(url: "https://github.com/ml-explore/mlx-swift", exact: "0.33.1", traits: []),
+    ],
     targets: [
         .target(name: "SayTypeCore"),
         .executableTarget(
             name: "SayTypeApp",
-            dependencies: ["SayTypeCore"],
+            dependencies: appDependencies,
+            swiftSettings: appSwiftSettings,
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("AudioToolbox"),
@@ -32,5 +68,5 @@ let package = Package(
             dependencies: ["SayTypeCore"],
             path: "Tests/SayTypeCoreChecks"
         ),
-    ]
+    ] + extraTargets
 )

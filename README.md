@@ -1,6 +1,20 @@
 # SayType
 
-Tiny macOS menu-bar dictation app using Apple native on-device speech.
+Tiny macOS menu-bar dictation app using Apple native on-device speech, with an optional on-device **Bilingual (English + 中文)** mode on Apple Silicon.
+
+## How SayType compares to Wispr Flow
+
+| | SayType (v0.3.0) | Wispr Flow |
+|---|---|---|
+| **Privacy & offline** | **100% on-device** — audio never leaves your Mac, works offline (after one-time model download for Bilingual), no account | Cloud-processed — requires internet and sends audio/app context to servers (Privacy Mode available) |
+| **Price & limits** | **Free & unlimited** | Free tier capped at 2,000 words/week; Pro is \$15/month (\$144/year) |
+| **Stop-to-paste latency** | **~0.6–1 s** (Apple) / **~1.5–2 s** (Bilingual, ~5 s clip on Apple M2 8 GB; ~230–280 ms raw model decode) | Cloud network + ASR + LLM round-trip |
+| **Mixed English + 中文** | **Mid-sentence switching** (1-word insertions and clause switches) in Bilingual mode; small on-device model can occasionally translate a word at a language boundary | Documents one language per dictation; handles familiar loanwords via cloud LLM, mid-sentence switching not guaranteed |
+| **AI rewriting & tone** | Verbatim dictation (keeps your words as spoken) | Removes filler words ("um"/"uh"), auto-edits self-corrections, adapts tone per app |
+| **Context & vocabulary** | Local `dictionary.json` hints | Uses active-app context (cloud) |
+| **Platforms & languages** | macOS 26+ (Bilingual mode: Apple Silicon, EN+ZH) | macOS, Windows, iOS, Android; 100+ languages |
+
+*Comparison as of December 2026 based on [Wispr Flow's public pricing and docs](https://wisprflow.ai). Not affiliated with Wispr; trademarks belong to their owners.*
 
 ## Download or update
 
@@ -16,14 +30,14 @@ The release is signed with an Apple Development certificate and is not notarized
 - Press once to record, press again to finish and paste.
 - Caps Lock is captured when recording starts; when it is on, the final transcript is pasted in uppercase.
 - Dictation temporarily uses the clipboard, then restores its previous contents after a short delay. Any newer copy you make is preserved. Apps that take longer than half a second to read a paste may need you to dictate again.
-- Uses macOS 26 `SpeechAnalyzer` + `DictationTranscriber`.
-- Uses the current macOS keyboard/input source to choose the speech language at recording start. Switch to a Simplified Chinese input method with `Control+Space` before recording to dictate Mandarin; English is the fallback.
-- Prepares English and Simplified Chinese speech assets in the background after launch so recording can start promptly.
+- Two dictation modes in the menu bar:
+  - **Follow Keyboard (Apple)** (default): uses Apple's built-in on-device speech recognition, follows the current macOS keyboard/input source (`Control+Space` for Simplified Chinese, English fallback), and prepares speech models in the background at launch so your first recording starts right away.
+  - **Bilingual (English + 中文)** (optional, Apple Silicon only): transcribes mixed English and Mandarin in one pass without switching keyboards. Choosing it in the menu bar offers a one-time ~680 MB on-device model download from Hugging Face (may not work from mainland China), and prepares it in the background when active. You can remove the downloaded model anytime from the menu.
 - The menu-bar icon changes color and symbol for ready, hotkey, preparing, recording, finishing, pasting, finished, and error states.
 
 ## First launch
 
-A three-page quick walkthrough opens once: click a text field, press `Option+Space`, wait for the orange microphone in the menu bar, speak, then press `Option+Space` again to paste. It also explains Caps Lock and lets you save private vocabulary hints and turn on **Start SayType at login**.
+A three-page quick walkthrough opens once: click a text field, press `Option+Space`, wait for the orange microphone in the menu bar, speak, then press `Option+Space` again to paste. It also explains Caps Lock and lets you save private vocabulary hints, download and enable **Bilingual (English + 中文)** (on Apple Silicon), and turn on **Start SayType at login**.
 
 The **Open walkthrough on launch** checkbox is off by default; first use always opens the walkthrough. Reopen it with **Quick Walkthrough…** in the SayType menu, or change **Show Walkthrough on Launch** there. The menu also has **Start at Login**.
 
@@ -44,12 +58,13 @@ English examples verified with Apple's on-device recognizer:
 - “face with tears of joy emoji” → 😂
 - “thumbs up emoji” → 👍
 
-Use these native names without the old “insert” prefix. The custom fuzzy emoji
-parser and catalog have been removed. Wording matters: “Taiwan flag emoji” was
+Use these native names without the old “insert” prefix. Wording matters: “Taiwan flag emoji” was
 left as words in testing, while the two alternatives above produced the flag.
 Recognition and command coverage depend on Apple's language and OS support;
 the complete system Dictation command list is not guaranteed by the speech API.
 Preserving a tab character does not move focus or send a Tab keystroke.
+
+Bilingual mode mirrors Apple's documented spoken formatting and emoji commands using a built-in post-pass. Minor differences from Apple's native engine may exist.
 
 ## Build
 
@@ -87,9 +102,9 @@ SayType loads domain terminology from:
 ~/Library/Application Support/SayType/dictionary.json
 ```
 
-If the file does not exist, SayType creates an empty local dictionary. `hints` are passed to Apple's speech recognizer as short contextual phrases, and optional `replace` entries are exact phrase rewrites applied before the transcript is pasted. Edits are picked up at the start of the next dictation session.
+If the file does not exist, SayType creates an empty local dictionary. `hints` are passed to the active speech recognizer (both Apple and Bilingual modes) as short contextual phrases, and optional `replace` entries are exact phrase rewrites applied before the transcript is pasted. Edits are picked up at the start of the next dictation session.
 
-The walkthrough lets you add one word or phrase per line with **Save hints**, or open the file in TextEdit with **Open hint file**. Added terms are recognition hints only; existing entries and replacements are preserved. Up to 100 unique hint phrases are supported. The save action reports a full list or malformed file instead of overwriting it. Personal hints stay on the current Mac and are not shared with other users or bundled into the app.
+The walkthrough lets you add one word or phrase per line with **Save hints**, or open the file in TextEdit with **Open hint file**. Added terms are recognition hints only; existing entries and replacements are preserved. Up to 100 unique hint phrases are supported (up to 30 are passed per session in Bilingual mode). The save action reports a full list or malformed file instead of overwriting it. Personal hints stay on the current Mac and are not shared with other users or bundled into the app.
 
 ## Signing
 
