@@ -1,6 +1,7 @@
 import Foundation
 import MLX
 import MLXNN
+import SayTypeCore
 
 public enum Qwen3ASRModelError: Error, LocalizedError {
     case missingModelFile(URL)
@@ -152,7 +153,13 @@ final class Qwen3ASRModel: Module {
             prefillOffset = stepEnd
         }
 
-        guard let finalPrefillHidden = lastHidden, maxTokens > 0 else {
+        let chunkDuration = Double(samples.count) / Double(Qwen3ASRConfig.sampleRate)
+        let effectiveMaxTokens = Qwen3DecodingGuard.effectiveMaxTokens(
+            forAudioDurationSeconds: chunkDuration,
+            ceiling: maxTokens
+        )
+
+        guard let finalPrefillHidden = lastHidden, effectiveMaxTokens > 0 else {
             return ("", normalizedLang, promptTokenCount, 0)
         }
 
@@ -162,11 +169,12 @@ final class Qwen3ASRModel: Module {
 
         let eosIds = tokenizer.eosTokenIds
         var generatedIds: [Int] = []
-        generatedIds.reserveCapacity(min(maxTokens, 128))
+        generatedIds.reserveCapacity(min(effectiveMaxTokens, 128))
+        var executedGenerationTokens = 0
 
-        for step in 0..<maxTokens {
+        for step in 0..<effectiveMaxTokens {
             let nextToken: MLXArray?
-            if step + 1 < maxTokens {
+            if step + 1 < effectiveMaxTokens {
                 let nextEmbed = model.embedTokens(currentToken.reshaped(1, 1))
                 let hidden = model(inputsEmbeds: nextEmbed, cache: cache)
                 let logits = projectLogits(hidden)
@@ -185,6 +193,15 @@ final class Qwen3ASRModel: Module {
                 break
             }
             generatedIds.append(tokenId)
+            executedGenerationTokens += 1
+
+            if let keepCount = Qwen3DecodingGuard.repetitionLoopTrimCount(in: generatedIds) {
+                generatedIds.removeLast(generatedIds.count - keepCount)
+                if let nextToken {
+                    eval(nextToken)
+                }
+                break
+            }
 
             if let nextToken {
                 currentToken = nextToken
@@ -193,14 +210,14 @@ final class Qwen3ASRModel: Module {
 
         let rawDecoded = tokenizer.decode(generatedIds, skipSpecialTokens: true)
         if let forcedLang = normalizedLang {
-            return (rawDecoded.trimmingCharacters(in: .whitespacesAndNewlines), forcedLang, promptTokenCount, generatedIds.count)
+            return (rawDecoded.trimmingCharacters(in: .whitespacesAndNewlines), forcedLang, promptTokenCount, executedGenerationTokens)
         }
         let parsed = config.parseASROutput(rawDecoded)
         return (
             parsed.text.trimmingCharacters(in: .whitespacesAndNewlines),
             parsed.language,
             promptTokenCount,
-            generatedIds.count
+            executedGenerationTokens
         )
     }
 
