@@ -253,6 +253,7 @@ struct SayTypeCoreChecks {
     private static func checkAudioInputSelectorActionUsesDefaultOrOverridesWithFallback() {
         let defaultBuiltIn = AudioInputCandidate(
             id: 20,
+            uid: "builtin-uid",
             name: "MacBook Air Microphone",
             inputChannelCount: 1,
             transport: .builtIn,
@@ -267,6 +268,7 @@ struct SayTypeCoreChecks {
         )
         let defaultAirPods = AudioInputCandidate(
             id: 30,
+            uid: "airpods-uid",
             name: "Matthew's AirPods",
             inputChannelCount: 1,
             transport: .bluetooth,
@@ -274,6 +276,7 @@ struct SayTypeCoreChecks {
         )
         let nonDefaultBuiltIn = AudioInputCandidate(
             id: 40,
+            uid: "builtin-2-uid",
             name: "MacBook Air Microphone",
             inputChannelCount: 1,
             transport: .builtIn,
@@ -281,6 +284,7 @@ struct SayTypeCoreChecks {
         )
         let usbMic = AudioInputCandidate(
             id: 50,
+            uid: "usb-uid",
             name: "Desk USB Microphone",
             inputChannelCount: 1,
             transport: .usb,
@@ -288,10 +292,58 @@ struct SayTypeCoreChecks {
         )
         let outputOnly = AudioInputCandidate(
             id: 60,
+            uid: "speakers-uid",
             name: "MacBook Air Speakers",
             inputChannelCount: 0,
             transport: .builtIn,
             isDefault: true
+        )
+
+        let defaultVirtual = AudioInputCandidate(
+            id: 70,
+            uid: "virtual-uid",
+            name: "Virtual Loopback",
+            inputChannelCount: 2,
+            transport: .virtual,
+            isDefault: true
+        )
+
+        // Manual selection by UID overrides the default, with the default as fallback.
+        expect(
+            AudioInputSelector.selectionAction(from: [defaultBuiltIn, usbMic], preferredUID: usbMic.uid)
+                == .overrideDevice(usbMic, fallbackDefault: defaultBuiltIn)
+        )
+        // Selected UID matching the current default -> no override needed.
+        expect(
+            AudioInputSelector.selectionAction(from: [defaultAirPods, nonDefaultBuiltIn], preferredUID: defaultAirPods.uid)
+                == .useSystemDefault(defaultAirPods)
+        )
+        // Selected input disconnected -> current default (UID stays saved for next dictation).
+        expect(
+            AudioInputSelector.selectionAction(from: [defaultBuiltIn], preferredUID: usbMic.uid)
+                == .useSystemDefault(defaultBuiltIn)
+        )
+        // Reconnected on a later dictation -> selected again, even with a new CoreAudio object id.
+        let reconnectedUSB = AudioInputCandidate(
+            id: 99, uid: usbMic.uid, name: usbMic.name, inputChannelCount: 1, transport: .usb
+        )
+        expect(
+            AudioInputSelector.selectionAction(from: [defaultBuiltIn, reconnectedUSB], preferredUID: usbMic.uid)
+                == .overrideDevice(reconnectedUSB, fallbackDefault: defaultBuiltIn)
+        )
+        // Output-only device can't be selected; name match alone doesn't select.
+        expect(
+            AudioInputSelector.selectionAction(from: [defaultBuiltIn, outputOnly], preferredUID: outputOnly.uid)
+                == .useSystemDefault(defaultBuiltIn)
+        )
+        expect(
+            AudioInputSelector.selectionAction(from: [defaultBuiltIn, usbMic], preferredUID: usbMic.name)
+                == .useSystemDefault(defaultBuiltIn)
+        )
+        // Empty UID == System Default.
+        expect(
+            AudioInputSelector.selectionAction(from: [defaultBuiltIn, usbMic], preferredUID: "")
+                == .useSystemDefault(defaultBuiltIn)
         )
 
         // Default built-in mic -> .useSystemDefault(builtIn)
@@ -300,11 +352,81 @@ struct SayTypeCoreChecks {
                 == .useSystemDefault(defaultBuiltIn)
         )
 
-        // Built-in mic overriding default Bluetooth -> .overrideDevice(builtIn, fallbackDefault: airpods)
+        // No preference: follow macOS default even when it's Bluetooth or virtual.
         expect(
             AudioInputSelector.selectionAction(from: [defaultAirPods, nonDefaultBuiltIn])
-                == .overrideDevice(nonDefaultBuiltIn, fallbackDefault: defaultAirPods)
+                == .useSystemDefault(defaultAirPods)
         )
+        expect(
+            AudioInputSelector.selectionAction(from: [nonDefaultBuiltIn, defaultVirtual])
+                == .useSystemDefault(defaultVirtual)
+        )
+
+        // Menu list: usable inputs only, sorted by name, private aggregates hidden.
+        let aggregate = AudioInputCandidate(
+            id: 80, uid: "CADefaultDeviceAggregate-1234-0", name: "CADefaultDeviceAggregate-1234-0",
+            inputChannelCount: 1, transport: .other
+        )
+        expect(
+            AudioInputSelector.selectableInputs(from: [usbMic, outputOnly, aggregate, defaultAirPods])
+                == [usbMic, defaultAirPods]
+        )
+
+        // Private aggregates are never selected: not by UID, not as default, not as no-default fallback.
+        let defaultAggregate = AudioInputCandidate(
+            id: 81, uid: "CADefaultDeviceAggregate-5678-0", name: "CADefaultDeviceAggregate-5678-0",
+            inputChannelCount: 2, transport: .other, isDefault: true
+        )
+        expect(
+            AudioInputSelector.selectionAction(from: [defaultBuiltIn, aggregate], preferredUID: aggregate.uid)
+                == .useSystemDefault(defaultBuiltIn)
+        )
+        expect(
+            AudioInputSelector.selectionAction(from: [defaultAggregate, usbMic])
+                == .overrideDevice(usbMic, fallbackDefault: nil)
+        )
+        expect(AudioInputSelector.selectionAction(from: [aggregate, outputOnly]) == nil)
+
+        // Missing selected input with no usable default -> best remaining input, no fallback.
+        expect(
+            AudioInputSelector.selectionAction(from: [outputOnly, usbMic, aggregate], preferredUID: "gone-uid")
+                == .overrideDevice(usbMic, fallbackDefault: nil)
+        )
+        expect(AudioInputSelector.selectionAction(from: [outputOnly], preferredUID: "gone-uid") == nil)
+
+        // Empty-UID inputs can't be persisted, so they're excluded from the picker.
+        let noUID = AudioInputCandidate(id: 82, name: "Mystery Mic", inputChannelCount: 1, transport: .usb)
+        expect(AudioInputSelector.selectableInputs(from: [noUID, usbMic]) == [usbMic])
+        expect(
+            AudioInputSelector.selectionAction(from: [defaultBuiltIn, noUID], preferredUID: "")
+                == .useSystemDefault(defaultBuiltIn)
+        )
+
+        // Duplicate names are differentiated: by manufacturer when unique, else by ordinal.
+        let dupA = AudioInputCandidate(id: 90, uid: "a", name: "USB Mic", manufacturer: "Acme", inputChannelCount: 1, transport: .usb)
+        let dupB = AudioInputCandidate(id: 91, uid: "b", name: "USB Mic", manufacturer: "Zed", inputChannelCount: 1, transport: .usb)
+        let dupC = AudioInputCandidate(id: 92, uid: "c", name: "USB Mic", manufacturer: "Zed", inputChannelCount: 1, transport: .usb)
+        expect(AudioInputSelector.menuTitles(for: [usbMic, dupA, dupB]) == ["Desk USB Microphone", "USB Mic (Acme)", "USB Mic (Zed)"])
+        expect(AudioInputSelector.menuTitles(for: [dupA, dupB, dupC]) == ["USB Mic (Acme)", "USB Mic (2)", "USB Mic (3)"])
+
+        // Preferences roundtrip/reset in an isolated suite.
+        let suiteName = "SayTypeCoreChecks.audioInput.\(UUID().uuidString)"
+        if let defaults = UserDefaults(suiteName: suiteName) {
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            expect(AudioInputPreferences.selectedDeviceUID(in: defaults) == nil)
+            AudioInputPreferences.setSelectedDeviceUID("usb-uid", in: defaults)
+            expect(AudioInputPreferences.selectedDeviceUID(in: defaults) == "usb-uid")
+            AudioInputPreferences.setSelectedDeviceUID(nil, in: defaults)
+            expect(AudioInputPreferences.selectedDeviceUID(in: defaults) == nil)
+            expect(defaults.object(forKey: AudioInputPreferences.selectedDeviceUIDKey) == nil)
+            AudioInputPreferences.setSelectedDeviceUID("usb-uid", in: defaults)
+            AudioInputPreferences.setSelectedDeviceUID("", in: defaults)
+            expect(AudioInputPreferences.selectedDeviceUID(in: defaults) == nil)
+            defaults.set("", forKey: AudioInputPreferences.selectedDeviceUIDKey)
+            expect(AudioInputPreferences.selectedDeviceUID(in: defaults) == nil)
+        } else {
+            expect(false)
+        }
 
         // Non-default physical mic when no default exists -> .overrideDevice(usbMic, fallbackDefault: nil)
         expect(

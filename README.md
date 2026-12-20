@@ -94,6 +94,15 @@ scripts/install-login-item.sh --uninstall
 
 Use **Enable dictation…** in the walkthrough to grant Microphone, Speech Recognition, and Accessibility. Accessibility is needed so SayType can observe `Option+Space` globally and post `Command+V` after copying the transcript. The shortcut becomes available after Accessibility is granted without relaunching the app.
 
+## Microphone
+
+By default SayType records from the macOS default input (System Settings → Sound → Input), including Bluetooth and virtual devices, in both Follow Keyboard and Bilingual modes. To pin a specific input, use **Microphone** in the menu bar menu; the list is read live from CoreAudio each time it opens. The choice is saved by CoreAudio device UID in the `selectedAudioInputDeviceUID` user default (String; absent means **System Default**). If the selected input is disconnected, SayType uses the current default and switches back automatically on the next dictation after it reconnects.
+
+```bash
+defaults read com.matthewowusu.saytype selectedAudioInputDeviceUID   # current choice
+defaults delete com.matthewowusu.saytype selectedAudioInputDeviceUID # back to System Default
+```
+
 ## Domain vocabulary
 
 SayType loads domain terminology from:

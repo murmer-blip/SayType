@@ -20,7 +20,15 @@ enum CoreAudioInputDeviceError: LocalizedError {
 
 enum CoreAudioInputDevice {
     static func applyPreferredInput(to engine: AVAudioEngine) throws -> AudioInputCandidate {
-        guard let action = AudioInputSelector.selectionAction(from: inputDevices()) else {
+        let preferredUID = AudioInputPreferences.selectedDeviceUID()
+        let devices = inputDevices()
+        if let preferredUID,
+           !AudioInputSelector.selectableInputs(from: devices).contains(where: { $0.uid == preferredUID }) {
+            AppLog.write("selected audio input unavailable; using system default input")
+        }
+        guard let action = AudioInputSelector.selectionAction(
+            from: devices, preferredUID: preferredUID
+        ) else {
             throw CoreAudioInputDeviceError.noInputDevices
         }
 
@@ -74,6 +82,7 @@ enum CoreAudioInputDevice {
         return deviceIDs().map { deviceID in
             AudioInputCandidate(
                 id: deviceID,
+                uid: stringProperty(kAudioDevicePropertyDeviceUID, for: deviceID),
                 name: stringProperty(kAudioObjectPropertyName, for: deviceID),
                 manufacturer: stringProperty(kAudioObjectPropertyManufacturer, for: deviceID),
                 inputChannelCount: inputChannelCount(for: deviceID),

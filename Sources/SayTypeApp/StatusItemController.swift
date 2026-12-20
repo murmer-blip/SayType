@@ -25,6 +25,8 @@ final class StatusItemController: NSObject {
     private let bilingualModeMenuItem = NSMenuItem(title: "Bilingual (English + 中文)", action: #selector(selectBilingualMode), keyEquivalent: "")
     private let removeBilingualModelMenuItem = NSMenuItem(title: "Remove Bilingual Model (680 MB)…", action: #selector(removeBilingualModel), keyEquivalent: "")
     #endif
+    private let microphoneMenuItem = NSMenuItem(title: "Microphone", action: nil, keyEquivalent: "")
+    private let microphoneMenu = NSMenu(title: "Microphone")
     private let permissionMenuItem = NSMenuItem(title: "Request Permissions", action: #selector(requestPermissions), keyEquivalent: "")
     private let walkthroughLaunchItem = NSMenuItem(title: "Show Walkthrough on Launch", action: #selector(toggleWalkthroughOnLaunch), keyEquivalent: "")
     private let loginItem = NSMenuItem(title: "Start at Login", action: #selector(toggleLogin), keyEquivalent: "")
@@ -55,6 +57,7 @@ final class StatusItemController: NSObject {
         button.contentTintColor = tintColor(for: state)
         button.toolTip = "SayType: \(state.statusText)"
         statusMenuItem.title = "SayType: \(state.statusText)"
+        microphoneMenuItem.isEnabled = !state.isBusy
         #if SAYTYPE_MLX
         updateModeMenuItems()
         #endif
@@ -118,6 +121,15 @@ final class StatusItemController: NSObject {
         menu.addItem(removeBilingualModelMenuItem)
         menu.addItem(NSMenuItem.separator())
         #endif
+        microphoneMenu.autoenablesItems = false
+        microphoneMenu.delegate = self
+        microphoneMenuItem.submenu = microphoneMenu
+        menu.addItem(microphoneMenuItem)
+        // Populated lazily when the submenu opens; the placeholder keeps the submenu openable.
+        let loadingItem = NSMenuItem(title: "Loading…", action: nil, keyEquivalent: "")
+        loadingItem.isEnabled = false
+        microphoneMenu.addItem(loadingItem)
+        menu.addItem(NSMenuItem.separator())
         menu.addItem(permissionMenuItem)
         let guideItem = NSMenuItem(title: "Quick Walkthrough…", action: #selector(showWalkthrough), keyEquivalent: "")
         guideItem.target = self
@@ -269,6 +281,68 @@ final class StatusItemController: NSObject {
     }
     #endif
 
+    /// Rebuilt from live CoreAudio state every time the Microphone submenu opens, so hot-plugged
+    /// Bluetooth/USB/virtual inputs appear without relaunching.
+    private func rebuildMicrophoneMenu() {
+        microphoneMenu.removeAllItems()
+        let devices = CoreAudioInputDevice.inputDevices()
+        let inputs = AudioInputSelector.selectableInputs(from: devices)
+        let titles = AudioInputSelector.menuTitles(for: inputs)
+        let canSelect = !currentState.isBusy
+        let selectedUID = AudioInputPreferences.selectedDeviceUID()
+        let selectedIsConnected = selectedUID.map { uid in inputs.contains { $0.uid == uid } } ?? false
+        let defaultName = inputs.first(where: \.isDefault)?.name
+
+        let systemItem = NSMenuItem(
+            title: defaultName.map { "System Default (\($0))" } ?? "System Default",
+            action: #selector(selectSystemDefaultMicrophone),
+            keyEquivalent: ""
+        )
+        systemItem.target = self
+        systemItem.isEnabled = canSelect
+        systemItem.state = selectedUID == nil ? .on : .off
+        microphoneMenu.addItem(systemItem)
+
+        if selectedUID != nil, !selectedIsConnected {
+            let missingItem = NSMenuItem(
+                title: "Selected microphone disconnected — using System Default",
+                action: nil,
+                keyEquivalent: ""
+            )
+            missingItem.state = .mixed
+            missingItem.isEnabled = false
+            microphoneMenu.addItem(missingItem)
+        }
+
+        microphoneMenu.addItem(NSMenuItem.separator())
+        if inputs.isEmpty {
+            let emptyItem = NSMenuItem(title: "No microphones found", action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            microphoneMenu.addItem(emptyItem)
+        }
+        for (input, title) in zip(inputs, titles) {
+            let item = NSMenuItem(title: title, action: #selector(selectMicrophone(_:)), keyEquivalent: "")
+            item.target = self
+            item.isEnabled = canSelect
+            item.representedObject = input.uid
+            item.state = input.uid == selectedUID ? .on : .off
+            microphoneMenu.addItem(item)
+        }
+    }
+
+    @objc private func selectSystemDefaultMicrophone() {
+        guard !currentState.isBusy else { return }
+        AudioInputPreferences.setSelectedDeviceUID(nil)
+        AppLog.write("microphone preference set to system default")
+    }
+
+    @objc private func selectMicrophone(_ sender: NSMenuItem) {
+        guard !currentState.isBusy,
+              let uid = sender.representedObject as? String, !uid.isEmpty else { return }
+        AudioInputPreferences.setSelectedDeviceUID(uid)
+        AppLog.write("microphone preference set to \(sender.title)")
+    }
+
     @objc private func requestPermissions() {
         onRequestPermissions?()
     }
@@ -300,6 +374,10 @@ final class StatusItemController: NSObject {
 
 extension StatusItemController: NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
+        if menu === microphoneMenu {
+            rebuildMicrophoneMenu()
+            return
+        }
         #if SAYTYPE_MLX
         if let provider = isBilingualModelInstalledProvider {
             isBilingualModelInstalled = provider()
