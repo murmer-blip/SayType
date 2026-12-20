@@ -208,7 +208,7 @@ struct SayTypeCoreChecks {
         let selected = AudioInputSelector.preferredInput(from: [
             AudioInputCandidate(
                 id: 10,
-                name: "Matthew's AirPods",
+                name: "Bluetooth Earbuds",
                 inputChannelCount: 1,
                 transport: .bluetooth,
                 isDefault: true
@@ -269,7 +269,7 @@ struct SayTypeCoreChecks {
         let defaultAirPods = AudioInputCandidate(
             id: 30,
             uid: "airpods-uid",
-            name: "Matthew's AirPods",
+            name: "Bluetooth Earbuds",
             inputChannelCount: 1,
             transport: .bluetooth,
             isDefault: true
@@ -369,7 +369,7 @@ struct SayTypeCoreChecks {
         )
         expect(
             AudioInputSelector.selectableInputs(from: [usbMic, outputOnly, aggregate, defaultAirPods])
-                == [usbMic, defaultAirPods]
+                == [defaultAirPods, usbMic]
         )
 
         // Private aggregates are never selected: not by UID, not as default, not as no-default fallback.

@@ -85,7 +85,7 @@ The optional command-line install remains available:
 SAYTYPE_INSTALL_LOGIN_ITEM=1 scripts/install-dev.sh
 ```
 
-This installs a per-user LaunchAgent at `~/Library/LaunchAgents/com.matthewowusu.saytype.login.plist`. You can inspect or remove it with:
+This installs a per-user LaunchAgent in `~/Library/LaunchAgents/`. You can inspect or remove it with:
 
 ```bash
 scripts/install-login-item.sh --status
@@ -96,12 +96,7 @@ Use **Enable dictation…** in the walkthrough to grant Microphone, Speech Recog
 
 ## Microphone
 
-By default SayType records from the macOS default input (System Settings → Sound → Input), including Bluetooth and virtual devices, in both Follow Keyboard and Bilingual modes. To pin a specific input, use **Microphone** in the menu bar menu; the list is read live from CoreAudio each time it opens. The choice is saved by CoreAudio device UID in the `selectedAudioInputDeviceUID` user default (String; absent means **System Default**). If the selected input is disconnected, SayType uses the current default and switches back automatically on the next dictation after it reconnects.
-
-```bash
-defaults read com.matthewowusu.saytype selectedAudioInputDeviceUID   # current choice
-defaults delete com.matthewowusu.saytype selectedAudioInputDeviceUID # back to System Default
-```
+By default SayType records from the macOS default input (System Settings → Sound → Input), including Bluetooth and virtual devices, in both Follow Keyboard and Bilingual modes. To pin a specific input, choose it from **SayType → Microphone** in the menu bar; the list is read live from CoreAudio each time it opens, and you can switch back anytime with **SayType → Microphone → System Default**. The choice is saved by CoreAudio device UID in the `selectedAudioInputDeviceUID` user default (absent means **System Default**). If the selected input is disconnected, SayType uses the current default and switches back automatically on the next dictation after it reconnects.
 
 ## Domain vocabulary
 
