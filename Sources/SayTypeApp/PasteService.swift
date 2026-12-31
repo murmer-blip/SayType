@@ -25,22 +25,24 @@ enum PasteError: LocalizedError {
 
 @MainActor
 final class PasteService {
-    private let worker: PasteboardWorker
+    private let pasteboard: NSPasteboard
+    private var pendingRestore: Task<Void, Never>?
+    private var preparingPaste = false
     private let isAccessibilityTrusted: () -> Bool
-    private let sendPaste: @Sendable () async throws -> Void
+    private let sendPaste: @MainActor () async throws -> Void
     private let waitBeforePaste: () async throws -> Void
     private let restoreDelay: Duration
 
     init(
         pasteboard: NSPasteboard = .general,
         isAccessibilityTrusted: @escaping () -> Bool = { AXIsProcessTrusted() },
-        sendPaste: @escaping @Sendable () async throws -> Void = { try await PasteService.postCommandV() },
+        sendPaste: @escaping @MainActor () async throws -> Void = { try await PasteService.postCommandV() },
         waitBeforePaste: @escaping () async throws -> Void = {
             try await Task.sleep(for: .milliseconds(120))
         },
         restoreDelay: Duration = .milliseconds(500)
     ) {
-        self.worker = PasteboardWorker(pasteboard: pasteboard)
+        self.pasteboard = pasteboard
         self.isAccessibilityTrusted = isAccessibilityTrusted
         self.sendPaste = sendPaste
         self.waitBeforePaste = waitBeforePaste
@@ -54,34 +56,67 @@ final class PasteService {
         }
 
         try Task.checkCancellation()
-        let prepared = try await worker.preparePaste(text)
+        // Keep AppKit promise fulfillment on the main thread. Let recording resume
+        // immediately, but never replace a transcript while a target may still read it.
+        await awaitPendingRestore()
+        try Task.checkCancellation()
+        guard !preparingPaste else { throw PasteError.clipboardUnavailable }
+        preparingPaste = true
+        defer { preparingPaste = false }
+
+        let originalChangeCount = pasteboard.changeCount
+        // Materialize every representation before clearing the system clipboard.
+        let savedItems = try (pasteboard.pasteboardItems ?? []).map { item in
+            let saved = NSPasteboardItem()
+            for type in item.types {
+                guard let data = item.data(forType: type), saved.setData(data, forType: type) else {
+                    throw PasteError.clipboardUnavailable
+                }
+            }
+            return saved
+        }
+        guard pasteboard.changeCount == originalChangeCount else {
+            throw PasteError.clipboardChanged
+        }
+
+        let temporaryChangeCount = pasteboard.clearContents()
+        let didWrite = pasteboard.setString(text, forType: .string)
+        func restoreIfUnchanged() {
+            guard pasteboard.changeCount == temporaryChangeCount else { return }
+            pasteboard.clearContents()
+            if !savedItems.isEmpty {
+                pasteboard.writeObjects(savedItems)
+            }
+        }
 
         do {
+            guard didWrite else { throw PasteError.clipboardUnavailable }
             try await waitBeforePaste()
-            try await worker.verifyUnchanged(expectedChangeCount: prepared.temporaryChangeCount)
+            try Task.checkCancellation()
+            guard pasteboard.changeCount == temporaryChangeCount else {
+                throw PasteError.clipboardChanged
+            }
             try await sendPaste()
         } catch {
-            await worker.restoreImmediately(
-                savedItems: prepared.savedItems,
-                temporaryChangeCount: prepared.temporaryChangeCount
-            )
+            restoreIfUnchanged()
             throw error
         }
 
-        // Posting Cmd+V does not acknowledge when the target app reads the clipboard.
-        // Keep the transcript available briefly in a detached background task, even if the caller cancels.
-        await worker.scheduleRestore(
-            savedItems: prepared.savedItems,
-            temporaryChangeCount: prepared.temporaryChangeCount,
-            delay: restoreDelay
-        )
+        // An unstructured task outlives cancellation or release of the caller.
+        pendingRestore = Task { @MainActor in
+            try? await Task.sleep(for: restoreDelay)
+            restoreIfUnchanged()
+            pendingRestore = nil
+        }
     }
 
     func awaitPendingRestore() async {
-        await worker.awaitPendingRestore()
+        while let task = pendingRestore { await task.value }
     }
 
-    private nonisolated static func postCommandV() async throws {
+    static func postCommandV(
+        post: (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }
+    ) async throws {
         guard let source = CGEventSource(stateID: .hidSystemState) else {
             throw PasteError.eventCreationFailed
         }
@@ -105,155 +140,13 @@ final class PasteService {
         }
 
         for (index, event) in cgEvents.enumerated() {
-            event.post(tap: .cghidEventTap)
+            post(event)
             if index + 1 < cgEvents.count {
                 // Use an uncancelled detached sleep so Command never sticks if the caller cancels mid-chord.
                 await Task.detached {
                     try? await Task.sleep(for: .milliseconds(20))
                 }.value
             }
-        }
-    }
-}
-
-private final class UncheckedPasteboardBox: @unchecked Sendable {
-    let pasteboard: NSPasteboard
-
-    init(_ pasteboard: NSPasteboard) {
-        self.pasteboard = pasteboard
-    }
-}
-
-private struct SavedPasteboardItem: Sendable {
-    let representations: [(rawType: String, data: Data)]
-}
-
-private struct PreparedPaste: Sendable {
-    let savedItems: [SavedPasteboardItem]
-    let temporaryChangeCount: Int
-}
-
-private actor PasteboardWorker {
-    private struct PendingRestore {
-        let savedItems: [SavedPasteboardItem]
-        let temporaryChangeCount: Int
-    }
-
-    private let pasteboardBox: UncheckedPasteboardBox
-    private var pendingRestoreTask: Task<Void, Never>?
-    private var pendingRestore: PendingRestore?
-
-    init(pasteboard: NSPasteboard) {
-        self.pasteboardBox = UncheckedPasteboardBox(pasteboard)
-    }
-
-    private var pasteboard: NSPasteboard {
-        pasteboardBox.pasteboard
-    }
-
-    func preparePaste(_ text: String) throws -> PreparedPaste {
-        let savedItems: [SavedPasteboardItem]
-        if let pending = pendingRestore {
-            pendingRestoreTask?.cancel()
-            pendingRestoreTask = nil
-            pendingRestore = nil
-            if pasteboard.changeCount == pending.temporaryChangeCount {
-                // Back-to-back paste before the 500 ms restore fired: carry forward the original clipboard.
-                savedItems = pending.savedItems
-            } else {
-                savedItems = try snapshotClipboard()
-            }
-        } else {
-            savedItems = try snapshotClipboard()
-        }
-
-        let temporaryChangeCount = pasteboard.clearContents()
-        let didWrite = pasteboard.setString(text, forType: .string)
-        guard didWrite else {
-            restore(savedItems: savedItems, ifChangeCountEquals: temporaryChangeCount)
-            throw PasteError.clipboardUnavailable
-        }
-        return PreparedPaste(savedItems: savedItems, temporaryChangeCount: temporaryChangeCount)
-    }
-
-    func verifyUnchanged(expectedChangeCount: Int) throws {
-        guard pasteboard.changeCount == expectedChangeCount else {
-            throw PasteError.clipboardChanged
-        }
-    }
-
-    func restoreImmediately(savedItems: [SavedPasteboardItem], temporaryChangeCount: Int) {
-        restore(savedItems: savedItems, ifChangeCountEquals: temporaryChangeCount)
-    }
-
-    func scheduleRestore(savedItems: [SavedPasteboardItem], temporaryChangeCount: Int, delay: Duration) {
-        pendingRestoreTask?.cancel()
-        pendingRestore = PendingRestore(
-            savedItems: savedItems,
-            temporaryChangeCount: temporaryChangeCount
-        )
-        pendingRestoreTask = Task.detached { [weak self] in
-            do {
-                try await Task.sleep(for: delay)
-            } catch {
-                return
-            }
-            await self?.completeScheduledRestore(expectedChangeCount: temporaryChangeCount)
-        }
-    }
-
-    func awaitPendingRestore() async {
-        while let task = pendingRestoreTask {
-            await task.value
-            if pendingRestoreTask == task {
-                pendingRestoreTask = nil
-            }
-        }
-    }
-
-    private func completeScheduledRestore(expectedChangeCount: Int) {
-        guard let pending = pendingRestore,
-              pending.temporaryChangeCount == expectedChangeCount else {
-            return
-        }
-        pendingRestore = nil
-        pendingRestoreTask = nil
-        restore(savedItems: pending.savedItems, ifChangeCountEquals: pending.temporaryChangeCount)
-    }
-
-    private func snapshotClipboard() throws -> [SavedPasteboardItem] {
-        let originalChangeCount = pasteboard.changeCount
-        // Materialize every representation before clearing the system clipboard.
-        let savedItems: [SavedPasteboardItem] = try (pasteboard.pasteboardItems ?? []).map { item in
-            var representations: [(rawType: String, data: Data)] = []
-            representations.reserveCapacity(item.types.count)
-            for type in item.types {
-                guard let data = item.data(forType: type) else {
-                    throw PasteError.clipboardUnavailable
-                }
-                representations.append((rawType: type.rawValue, data: data))
-            }
-            return SavedPasteboardItem(representations: representations)
-        }
-        guard pasteboard.changeCount == originalChangeCount else {
-            throw PasteError.clipboardChanged
-        }
-        return savedItems
-    }
-
-    private func restore(savedItems: [SavedPasteboardItem], ifChangeCountEquals temporaryChangeCount: Int) {
-        // A newer user copy takes precedence over our saved clipboard.
-        guard pasteboard.changeCount == temporaryChangeCount else { return }
-        pasteboard.clearContents()
-        if !savedItems.isEmpty {
-            let items: [NSPasteboardItem] = savedItems.map { saved in
-                let item = NSPasteboardItem()
-                for entry in saved.representations {
-                    item.setData(entry.data, forType: NSPasteboard.PasteboardType(rawValue: entry.rawType))
-                }
-                return item
-            }
-            pasteboard.writeObjects(items)
         }
     }
 }

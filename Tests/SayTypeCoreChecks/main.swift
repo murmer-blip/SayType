@@ -946,6 +946,21 @@ struct SayTypeCoreChecks {
         let finalContent = try! String(contentsOf: logURL, encoding: .utf8)
         let finalLines = finalContent.split(separator: "\n", omittingEmptySubsequences: true)
         expect(finalLines.count == 21)
+
+        // Keep the descriptor open across a rename followed by immediate replacement.
+        writer.write("before-rotation")
+        let deadline = ContinuousClock.now + .seconds(2)
+        while (try? String(contentsOf: logURL, encoding: .utf8).contains("before-rotation")) != true {
+            expect(ContinuousClock.now < deadline)
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        let rotatedURL = tempDir.appendingPathComponent("SayType.log.1")
+        try! FileManager.default.moveItem(at: logURL, to: rotatedURL)
+        try! Data().write(to: logURL)
+        writer.write("after-rotation")
+        writer.flush()
+        expect(try! String(contentsOf: logURL, encoding: .utf8).contains("after-rotation"))
+        expect(try! !String(contentsOf: rotatedURL, encoding: .utf8).contains("after-rotation"))
     }
 
     private static func expect(_ condition: @autoclosure () -> Bool, file: StaticString = #file, line: UInt = #line) {

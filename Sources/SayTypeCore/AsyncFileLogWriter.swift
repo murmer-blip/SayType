@@ -1,3 +1,4 @@
+import Darwin
 import Dispatch
 import Foundation
 
@@ -35,10 +36,6 @@ public final class AsyncFileLogWriter: @unchecked Sendable {
         let line = "\(formatter.string(from: timestamp)) \(message)\n"
         guard let data = line.data(using: .utf8) else { return }
 
-        if fileHandle != nil && !FileManager.default.fileExists(atPath: url.path) {
-            closeHandle()
-        }
-
         if writeData(data) {
             return
         }
@@ -60,21 +57,26 @@ public final class AsyncFileLogWriter: @unchecked Sendable {
 
     private func ensureFileHandle() -> FileHandle? {
         if let fileHandle {
-            return fileHandle
+            // Rotation may replace the file without ever leaving its path absent.
+            var current = stat()
+            var opened = stat()
+            if stat(url.path, &current) == 0,
+               fstat(fileHandle.fileDescriptor, &opened) == 0,
+               current.st_dev == opened.st_dev,
+               current.st_ino == opened.st_ino {
+                return fileHandle
+            }
+            closeHandle()
         }
 
         let fm = FileManager.default
         let directory = url.deletingLastPathComponent()
         try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
 
-        if !fm.fileExists(atPath: url.path) {
-            fm.createFile(atPath: url.path, contents: nil)
-        }
-
-        guard let handle = try? FileHandle(forWritingTo: url) else {
-            return nil
-        }
-        _ = try? handle.seekToEnd()
+        // O_APPEND also handles external truncation without leaving a zero-filled gap.
+        let descriptor = open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         fileHandle = handle
         return handle
     }

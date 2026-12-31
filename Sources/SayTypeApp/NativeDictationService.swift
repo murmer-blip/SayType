@@ -40,7 +40,8 @@ final class NativeDictationService: DictationEngine {
 
     var currentText: String {
         let rawText = assembler.text
-        if cachedRawText == rawText {
+        // Swift equality ignores normalization differences that affect regex matches.
+        if let cachedRawText, cachedRawText.utf8.elementsEqual(rawText.utf8) {
             return cachedRewrittenText
         }
         let rewritten = vocabulary.rewrite(rawText)

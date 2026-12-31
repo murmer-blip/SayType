@@ -162,9 +162,7 @@ struct SayTypePasteChecks {
                 pasteboard: board,
                 isAccessibilityTrusted: { true },
                 sendPaste: {
-                    for _ in 0..<3 {
-                        try await Task.sleep(for: .milliseconds(20))
-                    }
+                    try await PasteService.postCommandV { _ in }
                 },
                 waitBeforePaste: {}
             )
@@ -175,17 +173,42 @@ struct SayTypePasteChecks {
             await svc12.awaitPendingRestore()
             try expect(board.string(forType: .string) == "Original before heartbeat", "Restore clipboard after heartbeat check")
 
-            // Check 13: Back-to-back pastes before the 500 ms restore fires carry forward the original clipboard.
+            // A second paste must preserve the first target’s entire read window.
             seed("Pre-dictation original")
             let sharedService = service {}
             try await sharedService.copyAndPaste("First dictation")
             try expect(board.string(forType: .string) == "First dictation", "First dictation must be on clipboard")
+            let firstRead = Task { @MainActor [self] in
+                try await Task.sleep(for: .milliseconds(250))
+                try expect(board.string(forType: .string) == "First dictation", "Slow first target read the wrong transcript")
+            }
             try await sharedService.copyAndPaste("Second dictation")
+            try await firstRead.value
             try expect(board.string(forType: .string) == "Second dictation", "Second dictation must be on clipboard")
             await sharedService.awaitPendingRestore()
             try expect(board.string(forType: .string) == "Pre-dictation original", "Back-to-back paste must still restore original pre-dictation clipboard")
 
-            print("SayTypePasteChecks: 13 checks passed")
+            // Releasing the service must not abandon clipboard restoration.
+            seed("Original")
+            try await service {}.copyAndPaste("Temporary")
+            try await Task.sleep(for: .milliseconds(750))
+            try expect(board.string(forType: .string) == "Original", "Restore after service release")
+
+            // Cancel during the real chord, replacing only the event sink.
+            let chord = Task { @MainActor in
+                var events: [Int64] = []
+                try await PasteService.postCommandV { event in
+                    if events.isEmpty { withUnsafeCurrentTask { $0?.cancel() } }
+                    let key = event.getIntegerValueField(.keyboardEventKeycode)
+                    let down = key == 55 ? event.flags.contains(.maskCommand) : event.type == .keyDown
+                    events.append(down ? key : -key)
+                }
+                return events
+            }
+            let events = try await chord.value
+            try expect(events == [55, 9, -9, -55], "Cancellation must release V and Command")
+
+            print("SayTypePasteChecks: 15 checks passed")
         }
     }
 
