@@ -80,9 +80,13 @@ public enum AudioInputSelector {
 
     /// CoreAudio creates private `CADefaultDeviceAggregate-*` devices behind other apps' engines;
     /// they are transient and must never be selected or offered.
+    public static func isPrivateAggregate(uid: String, name: String) -> Bool {
+        uid.hasPrefix("CADefaultDeviceAggregate")
+            || name.hasPrefix("CADefaultDeviceAggregate")
+    }
+
     public static func isPrivateAggregate(_ candidate: AudioInputCandidate) -> Bool {
-        candidate.uid.hasPrefix("CADefaultDeviceAggregate")
-            || candidate.name.hasPrefix("CADefaultDeviceAggregate")
+        isPrivateAggregate(uid: candidate.uid, name: candidate.name)
     }
 
     private static func usableInputs(from candidates: [AudioInputCandidate]) -> [AudioInputCandidate] {

@@ -34,6 +34,10 @@ struct SayTypeCoreChecks {
         checkSpokenCommandFormatter()
         checkBilingualTranscriptPostProcessor()
         checkQwen3DecodingGuard()
+        checkDomainVocabularyPrecompilationOrderingMutationAndPerformance()
+        checkAudioInputSelectorPrivateAggregatePredicateAndSinglePassSemantics()
+        checkModelInstallStatusCountingFileManager()
+        checkAsyncFileLogWriter()
         print("SayTypeCoreChecks: all checks passed")
     }
 
@@ -782,6 +786,166 @@ struct SayTypeCoreChecks {
         expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: bigramLoop, singleTokenMinRepeats: .max, multiTokenMinRepeats: .max) == nil)
         expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: Array(repeating: 42, count: 10), singleTokenMinRepeats: 12) == nil)
         expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: [1] + Array(repeating: 0, count: 8), multiTokenMinRepeats: 4) == nil)
+    }
+
+    private static func checkDomainVocabularyPrecompilationOrderingMutationAndPerformance() {
+        // Longest-first ordering and lexicographical tie-breaking must match previous semantics.
+        let ordered = DomainVocabulary(terms: [
+            .init(text: "Target", replacements: ["alpha", "alpha beta", "alpha beta gamma"]),
+        ])
+        expect(ordered.rewrite("run alpha beta gamma and alpha beta and alpha") == "run Target and Target and Target")
+
+        // Codable round-trip fidelity and Equatable semantics (compiled rules excluded from equality/encoding).
+        let encoded = try! JSONEncoder().encode(ordered)
+        let decoded = try! JSONDecoder().decode(DomainVocabulary.self, from: encoded)
+        expect(decoded == ordered)
+        expect(decoded.rewrite("alpha beta gamma") == "Target")
+
+        // Mutating terms via append must rebuild compiled rules through didSet.
+        var mutable = DomainVocabulary(terms: [
+            .init(text: "SayType", replacements: ["say type"]),
+        ])
+        expect(mutable.rewrite("open say type") == "open SayType")
+        expect(mutable.rewrite("use qwen three") == "use qwen three")
+        mutable.terms.append(.init(text: "Qwen3", replacements: ["qwen three"]))
+        expect(mutable.rewrite("open say type with qwen three") == "open SayType with Qwen3")
+
+        // Empty text and empty replacement lists short-circuit cleanly.
+        expect(mutable.rewrite("") == "")
+        let hintsOnly = DomainVocabulary(terms: [.init(text: "HintOnly", hints: ["hint only"])])
+        expect(hintsOnly.rewrite("hint only") == "hint only")
+
+        // Repeated rewrites on a 100-phrase vocabulary stay fast (no per-call regex compilation).
+        let largeTerms = (1...100).map { i in
+            DomainVocabulary.Term(text: "Term\(i)", replacements: ["phrase number \(i)"])
+        }
+        let largeVocab = DomainVocabulary(terms: largeTerms)
+        let start = ContinuousClock.now
+        var output = ""
+        for step in 1...200 {
+            let partial = "streaming update \(step) with phrase number 42 and phrase number 99"
+            output = largeVocab.rewrite(partial)
+        }
+        let elapsed = ContinuousClock.now - start
+        expect(output == "streaming update 200 with Term42 and Term99")
+        expect(elapsed < .seconds(2))
+    }
+
+    private static func checkAudioInputSelectorPrivateAggregatePredicateAndSinglePassSemantics() {
+        expect(AudioInputSelector.isPrivateAggregate(uid: "CADefaultDeviceAggregate-123-0", name: "Built-In"))
+        expect(AudioInputSelector.isPrivateAggregate(uid: "normal-uid", name: "CADefaultDeviceAggregate-456-0"))
+        expect(!AudioInputSelector.isPrivateAggregate(uid: "builtin-uid", name: "MacBook Pro Microphone"))
+
+        let defaultMic = AudioInputCandidate(
+            id: 1, uid: "default-uid", name: "Built-In Mic", inputChannelCount: 1, transport: .builtIn, isDefault: true
+        )
+        let usbMic = AudioInputCandidate(
+            id: 2, uid: "usb-uid", name: "USB Mic", inputChannelCount: 1, transport: .usb, isDefault: false
+        )
+        let outputOnly = AudioInputCandidate(
+            id: 3, uid: "spk-uid", name: "Speakers", inputChannelCount: 0, transport: .builtIn, isDefault: false
+        )
+
+        // Single-pass selection action identifies disconnected preferred UIDs directly.
+        let disconnectedAction = AudioInputSelector.selectionAction(from: [defaultMic, outputOnly], preferredUID: usbMic.uid)
+        expect(disconnectedAction == .useSystemDefault(defaultMic))
+        if case let .useSystemDefault(selected) = disconnectedAction {
+            expect(selected.uid != usbMic.uid)
+        } else {
+            expect(false)
+        }
+
+        // Connected preferred UID resolves directly without needing a separate selectableInputs pass.
+        expect(
+            AudioInputSelector.selectionAction(from: [defaultMic, usbMic], preferredUID: usbMic.uid)
+                == .overrideDevice(usbMic, fallbackDefault: defaultMic)
+        )
+    }
+
+    private static func checkModelInstallStatusCountingFileManager() {
+        final class CountingFileManager: FileManager, @unchecked Sendable {
+            var attributesCallCount = 0
+            override func attributesOfItem(atPath path: String) throws -> [FileAttributeKey: Any] {
+                attributesCallCount += 1
+                return try super.attributesOfItem(atPath: path)
+            }
+        }
+
+        let fm = CountingFileManager()
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("saytype-install-cache-\(UUID().uuidString)", isDirectory: true)
+        let modelDir = Qwen3ModelManifest.modelDirectory(in: tempDir, fileManager: fm)
+        try! fm.createDirectory(at: modelDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        for spec in Qwen3ModelManifest.files {
+            let fileURL = modelDir.appendingPathComponent(spec.filename, isDirectory: false)
+            fm.createFile(atPath: fileURL.path, contents: nil)
+            let handle = try! FileHandle(forWritingTo: fileURL)
+            try! handle.truncate(atOffset: UInt64(spec.expectedBytes))
+            try! handle.close()
+        }
+
+        fm.attributesCallCount = 0
+        expect(Qwen3ModelManifest.isModelInstalled(at: modelDir, fileManager: fm))
+        expect(fm.attributesCallCount == Qwen3ModelManifest.files.count)
+
+        // Removing one file is immediately detected on refresh.
+        try! fm.removeItem(at: modelDir.appendingPathComponent("config.json", isDirectory: false))
+        fm.attributesCallCount = 0
+        expect(!Qwen3ModelManifest.isModelInstalled(at: modelDir, fileManager: fm))
+        expect(fm.attributesCallCount == 1)
+    }
+
+    private static func checkAsyncFileLogWriter() {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("saytype-log-\(UUID().uuidString)", isDirectory: true)
+        let logURL = tempDir.appendingPathComponent("SayType.log", isDirectory: false)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let writer = AsyncFileLogWriter(url: logURL, queueLabel: "com.saytype.checks.applog")
+
+        // Measure non-blocking caller-thread dispatch time for 14 consecutive writes.
+        let dispatchStart = ContinuousClock.now
+        for i in 1...14 {
+            writer.write("entry-\(i)")
+        }
+        let dispatchElapsed = ContinuousClock.now - dispatchStart
+        expect(dispatchElapsed < .milliseconds(50))
+
+        writer.flush()
+        let content = try! String(contentsOf: logURL, encoding: .utf8)
+        let lines = content.split(separator: "\n", omittingEmptySubsequences: true)
+        expect(lines.count == 14)
+
+        let isoFormatter = ISO8601DateFormatter()
+        for (idx, line) in lines.enumerated() {
+            let parts = line.split(separator: " ", maxSplits: 1)
+            expect(parts.count == 2)
+            expect(isoFormatter.date(from: String(parts[0])) != nil)
+            expect(parts[1] == "entry-\(idx + 1)")
+        }
+
+        // Recovery after external deletion of the log file.
+        try! FileManager.default.removeItem(at: logURL)
+        writer.write("after-delete")
+        writer.flush()
+        let recreated = try! String(contentsOf: logURL, encoding: .utf8)
+        expect(recreated.contains("after-delete"))
+
+        // Concurrent callers preserve delivery of all lines after flush().
+        let group = DispatchGroup()
+        let concurrentQueue = DispatchQueue(label: "com.saytype.checks.concurrent", attributes: .concurrent)
+        for i in 0..<20 {
+            group.enter()
+            concurrentQueue.async {
+                writer.write("concurrent-\(i)")
+                group.leave()
+            }
+        }
+        group.wait()
+        writer.flush()
+        let finalContent = try! String(contentsOf: logURL, encoding: .utf8)
+        let finalLines = finalContent.split(separator: "\n", omittingEmptySubsequences: true)
+        expect(finalLines.count == 21)
     }
 
     private static func expect(_ condition: @autoclosure () -> Bool, file: StaticString = #file, line: UInt = #line) {

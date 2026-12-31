@@ -26,6 +26,11 @@ public struct DomainVocabulary: Codable, Equatable, Sendable {
         }
     }
 
+    private struct CompiledReplacementRule: Sendable {
+        let expression: NSRegularExpression
+        let template: String
+    }
+
     public static let maximumRecognitionHints = 100
     public static let maximumBilingualPromptHints = 30
 
@@ -33,10 +38,37 @@ public struct DomainVocabulary: Codable, Equatable, Sendable {
 
     public static let builtIn = DomainVocabulary()
 
-    public var terms: [Term]
+    public var terms: [Term] {
+        didSet {
+            compiledRules = Self.compileRules(for: terms)
+        }
+    }
+
+    private var compiledRules: [CompiledReplacementRule]
+
+    private enum CodingKeys: String, CodingKey {
+        case terms
+    }
 
     public init(terms: [Term] = []) {
         self.terms = terms
+        self.compiledRules = Self.compileRules(for: terms)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedTerms = try container.decode([Term].self, forKey: .terms)
+        self.terms = decodedTerms
+        self.compiledRules = Self.compileRules(for: decodedTerms)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(terms, forKey: .terms)
+    }
+
+    public static func == (lhs: DomainVocabulary, rhs: DomainVocabulary) -> Bool {
+        lhs.terms == rhs.terms
     }
 
     public var recognitionHints: [String] {
@@ -99,11 +131,19 @@ public struct DomainVocabulary: Codable, Equatable, Sendable {
     }
 
     public func rewrite(_ text: String) -> String {
+        guard !text.isEmpty, !compiledRules.isEmpty else {
+            return text
+        }
+
         var rewritten = text
-        for term in terms {
-            for phrase in term.replacements.sorted(by: shouldPreferForReplacement) {
-                rewritten = replace(phrase: phrase, with: term.text, in: rewritten)
-            }
+        for rule in compiledRules {
+            let range = NSRange(rewritten.startIndex..<rewritten.endIndex, in: rewritten)
+            rewritten = rule.expression.stringByReplacingMatches(
+                in: rewritten,
+                options: [],
+                range: range,
+                withTemplate: rule.template
+            )
         }
         return rewritten
     }
@@ -118,28 +158,28 @@ public struct DomainVocabulary: Codable, Equatable, Sendable {
         hints.append(cleaned)
     }
 
-    private func shouldPreferForReplacement(_ lhs: String, _ rhs: String) -> Bool {
-        let left = normalize(lhs)
-        let right = normalize(rhs)
-        if left.count == right.count {
-            return left < right
+    private static func compileRules(for terms: [Term]) -> [CompiledReplacementRule] {
+        var rules: [CompiledReplacementRule] = []
+        for term in terms {
+            guard !term.replacements.isEmpty else { continue }
+            let sortedPhrases = term.replacements
+                .map { (phrase: $0, normalized: normalize($0)) }
+                .sorted { lhs, rhs in
+                    if lhs.normalized.count == rhs.normalized.count {
+                        return lhs.normalized < rhs.normalized
+                    }
+                    return lhs.normalized.count > rhs.normalized.count
+                }
+            let template = NSRegularExpression.escapedTemplate(for: term.text)
+            for candidate in sortedPhrases {
+                guard let pattern = replacementRegexPattern(for: candidate.phrase),
+                      let expression = try? NSRegularExpression(pattern: pattern) else {
+                    continue
+                }
+                rules.append(CompiledReplacementRule(expression: expression, template: template))
+            }
         }
-        return left.count > right.count
-    }
-
-    private func replace(phrase: String, with replacement: String, in text: String) -> String {
-        guard let pattern = Self.replacementRegexPattern(for: phrase),
-              let expression = try? NSRegularExpression(pattern: pattern) else {
-            return text
-        }
-
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        return expression.stringByReplacingMatches(
-            in: text,
-            options: [],
-            range: range,
-            withTemplate: NSRegularExpression.escapedTemplate(for: replacement)
-        )
+        return rules
     }
 }
 

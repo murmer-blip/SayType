@@ -34,10 +34,19 @@ final class NativeDictationService: DictationEngine {
     private var resultsTask: Task<Void, Never>?
     private var assembler = TranscriptAssembler()
     private var vocabulary = DomainVocabulary.builtIn
+    private var cachedRawText: String?
+    private var cachedRewrittenText = ""
     private var partialHandler: ((String) -> Void)?
 
     var currentText: String {
-        vocabulary.rewrite(assembler.text)
+        let rawText = assembler.text
+        if cachedRawText == rawText {
+            return cachedRewrittenText
+        }
+        let rewritten = vocabulary.rewrite(rawText)
+        cachedRawText = rawText
+        cachedRewrittenText = rewritten
+        return rewritten
     }
 
     func start(partial: @escaping (String) -> Void, onError: @escaping (Error) -> Void) async throws {
@@ -46,6 +55,7 @@ final class NativeDictationService: DictationEngine {
         partialHandler = partial
         assembler.reset()
         vocabulary = VocabularyStore.load()
+        invalidateRewriteCache()
 
         let locale = await preferredLocale()
         let transcriber = DictationTranscriber(locale: locale, preset: DictationConfiguration.preset)
@@ -163,6 +173,12 @@ final class NativeDictationService: DictationEngine {
         analysisTask = nil
         resultsTask = nil
         partialHandler = nil
+        invalidateRewriteCache()
+    }
+
+    private func invalidateRewriteCache() {
+        cachedRawText = nil
+        cachedRewrittenText = ""
     }
 
     private func applyVocabularyContext(to analyzer: SpeechAnalyzer) async {

@@ -14,6 +14,39 @@ public enum Qwen3ASRModelError: Error, LocalizedError {
     }
 }
 
+/// Holds single-entry evaluated prefix KV snapshots (keyed by `context`) and suffix embeddings
+/// (keyed by `normalizedLanguage`). Owned by `LoadedQwen3ASR` and strictly serialized on `mlxQueue`.
+final class Qwen3PromptCache {
+    struct PrefixEntry {
+        let context: String
+        let tokenCount: Int
+        let embedDType: DType
+        let layerSnapshots: [(keys: MLXArray, values: MLXArray)]
+    }
+
+    struct SuffixEntry {
+        let normalizedLanguage: String?
+        let tokenCount: Int
+        let embeds: MLXArray
+    }
+
+    private(set) var prefix: PrefixEntry?
+    private(set) var suffix: SuffixEntry?
+
+    func setPrefix(_ entry: PrefixEntry) {
+        prefix = entry
+    }
+
+    func setSuffix(_ entry: SuffixEntry) {
+        suffix = entry
+    }
+
+    func clear() {
+        prefix = nil
+        suffix = nil
+    }
+}
+
 /// Complete Qwen3-ASR-0.6B-4bit model (audio encoder + quantized Qwen3 text decoder).
 /// All methods are synchronous and MUST be called on the runtime's dedicated serial MLX queue.
 final class Qwen3ASRModel: Module {
@@ -99,6 +132,87 @@ final class Qwen3ASRModel: Module {
         (0..<config.textConfig.numHiddenLayers).map { _ in Qwen3KVCache() }
     }
 
+    private func resolvePrefixCache(
+        context: String,
+        tokenizer: Qwen2BPETokenizer,
+        prefillStepSize: Int,
+        promptCache: Qwen3PromptCache
+    ) -> (cache: [Qwen3KVCache], tokenCount: Int, embedDType: DType) {
+        if let cached = promptCache.prefix, cached.context == context {
+            let seeded = cached.layerSnapshots.map {
+                Qwen3KVCache(seededKeys: $0.keys, seededValues: $0.values)
+            }
+            return (seeded, cached.tokenCount, cached.embedDType)
+        }
+
+        let prefixPrompt = "<|im_start|>system\n\(context)<|im_end|>\n<|im_start|>user\n<|audio_start|>"
+        let prefixIds = tokenizer.encode(prefixPrompt)
+        let prefixEmbeds = model.embedTokens(
+            MLXArray(prefixIds.map(Int32.init)).expandedDimensions(axis: 0)
+        )
+        let prefixCache = makeCache()
+
+        var offset = 0
+        while offset < prefixIds.count {
+            let stepEnd = min(offset + prefillStepSize, prefixIds.count)
+            let slice = prefixEmbeds[0..., offset..<stepEnd, 0...]
+            let hidden = model(inputsEmbeds: slice, cache: prefixCache)
+            if stepEnd < prefixIds.count {
+                eval(hidden)
+            }
+            offset = stepEnd
+        }
+
+        let snapshots = prefixCache.compactMap { $0.snapshot() }
+        if snapshots.count == config.textConfig.numHiddenLayers {
+            eval(snapshots.flatMap { [$0.keys, $0.values] })
+            promptCache.setPrefix(
+                Qwen3PromptCache.PrefixEntry(
+                    context: context,
+                    tokenCount: prefixIds.count,
+                    embedDType: prefixEmbeds.dtype,
+                    layerSnapshots: snapshots
+                )
+            )
+            let seeded = snapshots.map {
+                Qwen3KVCache(seededKeys: $0.keys, seededValues: $0.values)
+            }
+            return (seeded, prefixIds.count, prefixEmbeds.dtype)
+        }
+
+        return (prefixCache, prefixIds.count, prefixEmbeds.dtype)
+    }
+
+    private func resolveSuffixEmbeds(
+        normalizedLang: String?,
+        tokenizer: Qwen2BPETokenizer,
+        promptCache: Qwen3PromptCache?
+    ) -> (embeds: MLXArray, tokenCount: Int) {
+        if let promptCache,
+           let cached = promptCache.suffix,
+           cached.normalizedLanguage == normalizedLang {
+            return (cached.embeds, cached.tokenCount)
+        }
+
+        let assistantPrefix = normalizedLang.map { "language \($0)<asr_text>" } ?? ""
+        let suffixPrompt = "<|audio_end|><|im_end|>\n<|im_start|>assistant\n\(assistantPrefix)"
+        let suffixIds = tokenizer.encode(suffixPrompt)
+        let suffixEmbeds = model.embedTokens(
+            MLXArray(suffixIds.map(Int32.init)).expandedDimensions(axis: 0)
+        )
+        if let promptCache {
+            eval(suffixEmbeds)
+            promptCache.setSuffix(
+                Qwen3PromptCache.SuffixEntry(
+                    normalizedLanguage: normalizedLang,
+                    tokenCount: suffixIds.count,
+                    embeds: suffixEmbeds
+                )
+            )
+        }
+        return (suffixEmbeds, suffixIds.count)
+    }
+
     /// Transcribes a single audio chunk (<= 60s) with greedy decoding (`temperature = 0.0`).
     func transcribeChunk(
         samples: [Float],
@@ -107,7 +221,8 @@ final class Qwen3ASRModel: Module {
         context: String,
         language: String?,
         maxTokens: Int = 512,
-        prefillStepSize: Int = 2048
+        prefillStepSize: Int = 2048,
+        promptCache: Qwen3PromptCache? = nil
     ) -> (text: String, detectedLanguage: String?, promptTokens: Int, generationTokens: Int) {
         let inputFeatures = melExtractor.extractFeatures(from: samples) // [1, 128, T]
         let audioFeatures = audioTower(inputFeatures) // [numAudioTokens, 1024]
@@ -115,37 +230,52 @@ final class Qwen3ASRModel: Module {
         let numAudioTokens = audioFeatures.dim(0)
 
         let normalizedLang = config.normalizeLanguage(language)
-        let assistantPrefix = normalizedLang.map { "language \($0)<asr_text>" } ?? ""
-
-        let prefixPrompt = "<|im_start|>system\n\(context)<|im_end|>\n<|im_start|>user\n<|audio_start|>"
-        let suffixPrompt = "<|audio_end|><|im_end|>\n<|im_start|>assistant\n\(assistantPrefix)"
-
-        let prefixIds = tokenizer.encode(prefixPrompt)
-        let suffixIds = tokenizer.encode(suffixPrompt)
-
-        let prefixEmbeds = model.embedTokens(
-            MLXArray(prefixIds.map(Int32.init)).expandedDimensions(axis: 0)
+        let (suffixEmbeds, suffixTokenCount) = resolveSuffixEmbeds(
+            normalizedLang: normalizedLang,
+            tokenizer: tokenizer,
+            promptCache: promptCache
         )
-        let suffixEmbeds = model.embedTokens(
-            MLXArray(suffixIds.map(Int32.init)).expandedDimensions(axis: 0)
-        )
-        let audioEmbeds = audioFeatures
-            .asType(prefixEmbeds.dtype)
-            .expandedDimensions(axis: 0)
 
-        let mergedEmbeds = concatenated([prefixEmbeds, audioEmbeds, suffixEmbeds], axis: 1)
-        let promptTokenCount = prefixIds.count + numAudioTokens + suffixIds.count
+        let cache: [Qwen3KVCache]
+        let embedsToPrefill: MLXArray
+        let promptTokenCount: Int
 
-        let cache = makeCache()
+        if let promptCache {
+            let prefixState = resolvePrefixCache(
+                context: context,
+                tokenizer: tokenizer,
+                prefillStepSize: prefillStepSize,
+                promptCache: promptCache
+            )
+            cache = prefixState.cache
+            let audioEmbeds = audioFeatures
+                .asType(prefixState.embedDType)
+                .expandedDimensions(axis: 0)
+            embedsToPrefill = concatenated([audioEmbeds, suffixEmbeds], axis: 1)
+            promptTokenCount = prefixState.tokenCount + numAudioTokens + suffixTokenCount
+        } else {
+            let prefixPrompt = "<|im_start|>system\n\(context)<|im_end|>\n<|im_start|>user\n<|audio_start|>"
+            let prefixIds = tokenizer.encode(prefixPrompt)
+            let prefixEmbeds = model.embedTokens(
+                MLXArray(prefixIds.map(Int32.init)).expandedDimensions(axis: 0)
+            )
+            let audioEmbeds = audioFeatures
+                .asType(prefixEmbeds.dtype)
+                .expandedDimensions(axis: 0)
+            cache = makeCache()
+            embedsToPrefill = concatenated([prefixEmbeds, audioEmbeds, suffixEmbeds], axis: 1)
+            promptTokenCount = prefixIds.count + numAudioTokens + suffixTokenCount
+        }
 
-        // Chunked prefill if prompt exceeds prefillStepSize, projecting only the final position.
+        // Chunked prefill if remaining prompt exceeds prefillStepSize, projecting only the final position.
+        let prefillCount = embedsToPrefill.dim(1)
         var prefillOffset = 0
         var lastHidden: MLXArray?
-        while prefillOffset < promptTokenCount {
-            let stepEnd = min(prefillOffset + prefillStepSize, promptTokenCount)
-            let slice = mergedEmbeds[0..., prefillOffset..<stepEnd, 0...]
+        while prefillOffset < prefillCount {
+            let stepEnd = min(prefillOffset + prefillStepSize, prefillCount)
+            let slice = embedsToPrefill[0..., prefillOffset..<stepEnd, 0...]
             let hidden = model(inputsEmbeds: slice, cache: cache)
-            if stepEnd < promptTokenCount {
+            if stepEnd < prefillCount {
                 eval(hidden)
             } else {
                 lastHidden = hidden[0..., (hidden.dim(1) - 1)..., 0...]
@@ -228,7 +358,8 @@ final class Qwen3ASRModel: Module {
         tokenizer: Qwen2BPETokenizer,
         context: String = "",
         language: String? = nil,
-        maxTokens: Int = 512
+        maxTokens: Int = 512,
+        promptCache: Qwen3PromptCache? = nil
     ) -> Qwen3TranscriptionOutput {
         let start = CFAbsoluteTimeGetCurrent()
         let durationSeconds = Double(samples.count) / Double(Qwen3ASRConfig.sampleRate)
@@ -265,7 +396,8 @@ final class Qwen3ASRModel: Module {
                 tokenizer: tokenizer,
                 context: context,
                 language: language,
-                maxTokens: maxTokens
+                maxTokens: maxTokens,
+                promptCache: promptCache
             )
             chunkTexts.append(result.text)
             chunkLanguages.append(result.detectedLanguage)

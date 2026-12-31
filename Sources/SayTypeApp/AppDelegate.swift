@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var bilingualService: BilingualDictationService?
     private var bilingualLifecycleTask: Task<Void, Never>?
     private var isRemovingBilingualModel = false
+    private var lastWalkthroughBusyState: Bool?
     private var pendingAlert: (title: String, message: String)?
     #endif
 
@@ -30,10 +31,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.bilingualService = bilingualService
         let coordinator = DictationCoordinator(
             bilingualService: bilingualService,
-            isBilingualModelInstalled: { modelDownloader.isModelInstalled },
+            isBilingualModelInstalled: { modelDownloader.refreshModelInstalled() },
             stateChanged: { [weak self, weak statusItemController] state in
                 statusItemController?.render(state)
-                self?.syncWalkthroughBilingualState(isBusy: state.isBusy)
+                if let self,
+                   self.walkthroughController.isWindowVisible,
+                   self.lastWalkthroughBusyState != state.isBusy {
+                    self.syncWalkthroughBilingualState(isBusy: state.isBusy)
+                }
                 if !state.isBusy {
                     Task { @MainActor [weak self] in
                         self?.presentPendingAlertIfNeeded()
@@ -82,11 +87,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.cancelBilingualDownload()
         }
         walkthroughController.onRefreshBilingualState = { [weak self] in
-            self?.coordinator?.fallbackToAppleIfBilingualModelMissing()
-            self?.syncWalkthroughBilingualState()
+            guard let self else { return }
+            _ = self.modelDownloader.refreshModelInstalled()
+            self.coordinator?.fallbackToAppleIfBilingualModelMissing()
+            self.syncWalkthroughBilingualState()
         }
         statusItemController.isBilingualModelInstalledProvider = { [weak self] in
-            self?.modelDownloader.isModelInstalled ?? false
+            self?.modelDownloader.refreshModelInstalled() ?? false
         }
         statusItemController.setMode(coordinator.currentMode)
         statusItemController.setBilingualModelInstalled(modelDownloader.isModelInstalled)
@@ -112,7 +119,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.statusItemController?.setDownloadState(downloadState)
             self.statusItemController?.setBilingualModelInstalled(self.modelDownloader.isModelInstalled)
-            self.syncWalkthroughBilingualState()
+            if self.walkthroughController.isWindowVisible {
+                self.syncWalkthroughBilingualState()
+            }
             if case let .failed(message) = downloadState, !self.walkthroughController.isShowingBilingualSetup {
                 self.presentOrDeferError(
                     title: "Couldn’t download Bilingual speech model",
@@ -211,12 +220,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func syncWalkthroughBilingualState(isBusy: Bool? = nil) {
+        let resolvedBusy = isBusy ?? coordinator?.isBusy ?? false
+        lastWalkthroughBusyState = resolvedBusy
         walkthroughController.updateBilingualState(
             WalkthroughController.BilingualState(
                 mode: coordinator?.currentMode ?? .appleFollowKeyboard,
                 isInstalled: modelDownloader.isModelInstalled,
                 downloadState: modelDownloader.state,
-                isBusy: isBusy ?? coordinator?.isBusy ?? false,
+                isBusy: resolvedBusy,
                 isRemoving: isRemovingBilingualModel
             )
         )
@@ -349,6 +360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         bilingualLifecycleTask = nil
         #endif
         AppLog.write("app terminating")
+        AppLog.flush()
         accessibilityTimer?.invalidate()
     }
 }

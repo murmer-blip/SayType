@@ -262,60 +262,46 @@ final class Qwen3ASRAudioEncoder: Module {
         var hiddenStates = concatenated(hiddenList, axis: 0) // [seqLen, dModel]
         let seqLen = hiddenStates.dim(0)
 
-        // Windowed block-diagonal attention mask (n_window_infer = 800 -> 8 chunks per window).
+        // Windowed attention (n_window_infer = 800 -> 8 chunks / 104 tokens per window):
+        // batch all full windows together with mask: nil and run any partial tail separately.
+        let dModel = hiddenStates.dim(1)
         let windowsPerGroup = max(1, config.nWindowInfer / (config.nWindow * 2))
         let windowAfterCNN = max(1, maxLenAfterCNN * windowsPerGroup)
+        let fullWindowCount = seqLen / windowAfterCNN
+        let fullTokenCount = fullWindowCount * windowAfterCNN
+        let tailLen = seqLen % windowAfterCNN
 
-        var cuSeqlens: [Int] = [0]
-        var remaining = seqLen
-        var running = 0
-        while remaining > 0 {
-            let step = min(windowAfterCNN, remaining)
-            running += step
-            cuSeqlens.append(running)
-            remaining -= step
+        var fullOutput: MLXArray?
+        if fullWindowCount > 0 {
+            var batched = hiddenStates[0..<fullTokenCount, 0...]
+                .reshaped(fullWindowCount, windowAfterCNN, dModel)
+            for layer in layers {
+                batched = layer(batched, mask: nil)
+            }
+            fullOutput = batched.reshaped(fullTokenCount, dModel)
         }
 
-        let attentionMask: MLXArray?
-        if cuSeqlens.count <= 2 {
-            // Single full window: all tokens attend to all tokens, no mask needed.
-            attentionMask = nil
-        } else {
-            attentionMask = createBlockAttentionMask(
-                seqLen: seqLen,
-                cuSeqlens: cuSeqlens,
-                dtype: hiddenStates.dtype
-            ).expandedDimensions(axes: [0, 1])
+        var tailOutput: MLXArray?
+        if tailLen > 0 {
+            var tail = hiddenStates[fullTokenCount..<seqLen, 0...]
+                .expandedDimensions(axis: 0) // [1, tailLen, dModel]
+            for layer in layers {
+                tail = layer(tail, mask: nil)
+            }
+            tailOutput = tail[0] // [tailLen, dModel]
         }
 
-        hiddenStates = hiddenStates.expandedDimensions(axis: 0) // [1, seqLen, dModel]
-        for layer in layers {
-            hiddenStates = layer(hiddenStates, mask: attentionMask)
+        if let fullOutput, let tailOutput {
+            hiddenStates = concatenated([fullOutput, tailOutput], axis: 0)
+        } else if let fullOutput {
+            hiddenStates = fullOutput
+        } else if let tailOutput {
+            hiddenStates = tailOutput
         }
 
-        hiddenStates = hiddenStates[0] // [seqLen, dModel]
         hiddenStates = lnPost(hiddenStates)
         hiddenStates = gelu(proj1(hiddenStates))
         hiddenStates = proj2(hiddenStates)
         return hiddenStates
-    }
-
-    private func createBlockAttentionMask(
-        seqLen: Int,
-        cuSeqlens: [Int],
-        dtype: DType
-    ) -> MLXArray {
-        var values = [Float](repeating: -1e9, count: seqLen * seqLen)
-        for i in 0..<(cuSeqlens.count - 1) {
-            let start = cuSeqlens[i]
-            let end = cuSeqlens[i + 1]
-            for row in start..<end {
-                let rowOffset = row * seqLen
-                for col in start..<end {
-                    values[rowOffset + col] = 0.0
-                }
-            }
-        }
-        return MLXArray(values, [seqLen, seqLen]).asType(dtype)
     }
 }

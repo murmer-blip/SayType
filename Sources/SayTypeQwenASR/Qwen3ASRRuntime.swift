@@ -22,6 +22,7 @@ private final class LoadedQwen3ASR: @unchecked Sendable {
     let model: Qwen3ASRModel
     let tokenizer: Qwen2BPETokenizer
     let melExtractor: Qwen3ASRMelSpectrogram
+    let promptCache = Qwen3PromptCache()
 
     init(model: Qwen3ASRModel, tokenizer: Qwen2BPETokenizer, melExtractor: Qwen3ASRMelSpectrogram) {
         self.model = model
@@ -270,7 +271,8 @@ public actor Qwen3ASRRuntime {
                 melExtractor: loaded.melExtractor,
                 tokenizer: loaded.tokenizer,
                 context: context,
-                language: language
+                language: language,
+                promptCache: loaded.promptCache
             )
         }
         hasWarmedUp = true
@@ -380,6 +382,7 @@ public actor Qwen3ASRRuntime {
     private static func releaseAndClearCache(_ box: ReleaseBox?, on queue: DispatchQueue, initializedFlag: OSAllocatedUnfairLock<Bool>) async {
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             queue.async {
+                box?.value?.promptCache.clear()
                 box?.value = nil
                 if initializedFlag.withLock({ $0 }) { Memory.clearCache() }
                 cont.resume()

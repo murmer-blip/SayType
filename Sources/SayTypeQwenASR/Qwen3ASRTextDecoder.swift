@@ -7,16 +7,36 @@ final class Qwen3KVCache {
     private var values: MLXArray?
     private(set) var offset: Int = 0
     private let step: Int
+    private var isSharedSeed = false
 
     init(step: Int = 256) {
         self.step = step
+    }
+
+    /// Creates a fresh cache seeded from a trimmed, evaluated prefix KV snapshot.
+    /// The first `update` always allocates a new buffer so the shared snapshot is never mutated.
+    init(seededKeys: MLXArray, seededValues: MLXArray, step: Int = 256) {
+        self.keys = seededKeys
+        self.values = seededValues
+        self.offset = seededKeys.dim(2)
+        self.step = step
+        self.isSharedSeed = true
+    }
+
+    /// Returns trimmed `(keys, values)` tensors covering `[0..<offset]` for snapshot reuse.
+    func snapshot() -> (keys: MLXArray, values: MLXArray)? {
+        guard offset > 0, let keys, let values else { return nil }
+        return (
+            keys[0..., 0..., 0..<offset, 0...],
+            values[0..., 0..., 0..<offset, 0...]
+        )
     }
 
     func update(keys newKeys: MLXArray, values newValues: MLXArray) -> (MLXArray, MLXArray) {
         let prev = offset
         let incoming = newKeys.dim(2)
 
-        if keys == nil || (prev + incoming) > keys!.dim(2) {
+        if keys == nil || isSharedSeed || (prev + incoming) > keys!.dim(2) {
             let b = newKeys.dim(0)
             let kvHeads = newKeys.dim(1)
             let headDim = newKeys.dim(3)
@@ -26,7 +46,7 @@ final class Qwen3KVCache {
             let vPad = MLXArray.zeros([b, kvHeads, allocLen, headDim], dtype: newValues.dtype)
 
             if var existingK = keys, var existingV = values {
-                if prev % step != 0 {
+                if isSharedSeed || prev % step != 0 {
                     existingK = existingK[0..., 0..., 0..<prev, 0...]
                     existingV = existingV[0..., 0..., 0..<prev, 0...]
                 }
@@ -36,6 +56,7 @@ final class Qwen3KVCache {
                 keys = kPad
                 values = vPad
             }
+            isSharedSeed = false
         }
 
         offset += incoming
