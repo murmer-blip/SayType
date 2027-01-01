@@ -59,6 +59,7 @@ final class BilingualDictationService: DictationEngine {
         if Qwen3ASRMelSpectrogram.isSilenceOrTooShort(samples) {
             pendingReload?.cancel()
             await releaseSessionLease()
+            AppLog.write("bilingual transcribe skipped reason=silence_or_too_short audioSec=\(String(format: "%.2f", Double(samples.count) / AudioCaptureRecorder.targetSampleRate))")
             return ""
         }
 
@@ -88,7 +89,7 @@ final class BilingualDictationService: DictationEngine {
             await releaseSessionLease()
 
             AppLog.write(
-                "bilingual transcribe audioSec=\(String(format: "%.2f", output.audioDurationSeconds)) procSec=\(String(format: "%.2f", output.processingSeconds)) lang=\(output.detectedLanguage ?? "unknown") chars=\(output.text.count)"
+                "bilingual transcribe audioSec=\(String(format: "%.2f", output.audioDurationSeconds)) procSec=\(String(format: "%.2f", output.processingSeconds)) lang=\(Qwen3DecodingStats.logSafeLanguage(output.detectedLanguage)) chars=\(output.text.count) \(output.decoding.logDescription)"
             )
             return BilingualTranscriptPostProcessor.process(output.text, vocabulary: vocabulary)
         } catch {

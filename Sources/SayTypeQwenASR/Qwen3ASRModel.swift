@@ -223,7 +223,7 @@ final class Qwen3ASRModel: Module {
         maxTokens: Int = 512,
         prefillStepSize: Int = 2048,
         promptCache: Qwen3PromptCache? = nil
-    ) -> (text: String, detectedLanguage: String?, promptTokens: Int, generationTokens: Int) {
+    ) -> (text: String, detectedLanguage: String?, stats: Qwen3ChunkDecodingStats) {
         let inputFeatures = melExtractor.extractFeatures(from: samples) // [1, 128, T]
         let audioFeatures = audioTower(inputFeatures) // [numAudioTokens, 1024]
         eval(audioFeatures)
@@ -290,7 +290,12 @@ final class Qwen3ASRModel: Module {
         )
 
         guard let finalPrefillHidden = lastHidden, effectiveMaxTokens > 0 else {
-            return ("", normalizedLang, promptTokenCount, 0)
+            return ("", normalizedLang, Qwen3ChunkDecodingStats(
+                promptTokens: promptTokenCount,
+                generatedTokens: 0,
+                maxTokens: effectiveMaxTokens,
+                stopReason: .maxTokens
+            ))
         }
 
         let firstLogits = projectLogits(finalPrefillHidden) // [1, 1, vocab]
@@ -301,6 +306,8 @@ final class Qwen3ASRModel: Module {
         var generatedIds: [Int] = []
         generatedIds.reserveCapacity(min(effectiveMaxTokens, 128))
         var executedGenerationTokens = 0
+        // Falling out of the loop means the budget ran out; every early exit overwrites this.
+        var stopReason = Qwen3StopReason.maxTokens
 
         for step in 0..<effectiveMaxTokens {
             let nextToken: MLXArray?
@@ -317,6 +324,7 @@ final class Qwen3ASRModel: Module {
 
             let tokenId = Int(currentToken.item(Int32.self))
             if eosIds.contains(tokenId) {
+                stopReason = .eos
                 if let nextToken {
                     eval(nextToken)
                 }
@@ -325,8 +333,12 @@ final class Qwen3ASRModel: Module {
             generatedIds.append(tokenId)
             executedGenerationTokens += 1
 
-            if let keepCount = Qwen3DecodingGuard.repetitionLoopTrimCount(in: generatedIds) {
+            if let loop = Qwen3DecodingGuard.detectRepetitionLoop(in: generatedIds) {
+                let keepCount = Qwen3DecodingGuard.trimmedTokenCount(for: loop, in: generatedIds) {
+                    tokenizer.decode($0, skipSpecialTokens: false)
+                }
                 generatedIds.removeLast(generatedIds.count - keepCount)
+                stopReason = .repetitionGuard
                 if let nextToken {
                     eval(nextToken)
                 }
@@ -338,16 +350,21 @@ final class Qwen3ASRModel: Module {
             }
         }
 
+        let stats = Qwen3ChunkDecodingStats(
+            promptTokens: promptTokenCount,
+            generatedTokens: executedGenerationTokens,
+            maxTokens: effectiveMaxTokens,
+            stopReason: stopReason
+        )
         let rawDecoded = tokenizer.decode(generatedIds, skipSpecialTokens: true)
         if let forcedLang = normalizedLang {
-            return (rawDecoded.trimmingCharacters(in: .whitespacesAndNewlines), forcedLang, promptTokenCount, executedGenerationTokens)
+            return (rawDecoded.trimmingCharacters(in: .whitespacesAndNewlines), forcedLang, stats)
         }
         let parsed = config.parseASROutput(rawDecoded)
         return (
             parsed.text.trimmingCharacters(in: .whitespacesAndNewlines),
             parsed.language,
-            promptTokenCount,
-            executedGenerationTokens
+            stats
         )
     }
 
@@ -385,6 +402,7 @@ final class Qwen3ASRModel: Module {
         var chunkLanguages: [String?] = []
         chunkTexts.reserveCapacity(chunks.count)
         chunkLanguages.reserveCapacity(chunks.count)
+        var decoding = Qwen3DecodingStats()
 
         for chunk in chunks {
             if Qwen3ASRMelSpectrogram.isSilenceOrTooShort(chunk.samples) {
@@ -401,6 +419,7 @@ final class Qwen3ASRModel: Module {
             )
             chunkTexts.append(result.text)
             chunkLanguages.append(result.detectedLanguage)
+            decoding.append(result.stats)
         }
 
         let joined = Self.joinChunkTexts(chunkTexts, languages: chunkLanguages)
@@ -410,7 +429,8 @@ final class Qwen3ASRModel: Module {
             text: joined,
             detectedLanguage: primaryLanguage,
             processingSeconds: elapsed,
-            audioDurationSeconds: durationSeconds
+            audioDurationSeconds: durationSeconds,
+            decoding: decoding
         )
     }
 

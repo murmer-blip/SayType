@@ -1,6 +1,7 @@
 import Dispatch
 import Foundation
 import MLX
+import SayTypeCore
 import os
 
 public struct Qwen3TranscriptionOutput: Sendable, Equatable {
@@ -8,12 +9,20 @@ public struct Qwen3TranscriptionOutput: Sendable, Equatable {
     public let detectedLanguage: String?
     public let processingSeconds: Double
     public let audioDurationSeconds: Double
+    public let decoding: Qwen3DecodingStats
 
-    public init(text: String, detectedLanguage: String?, processingSeconds: Double, audioDurationSeconds: Double) {
+    public init(
+        text: String,
+        detectedLanguage: String?,
+        processingSeconds: Double,
+        audioDurationSeconds: Double,
+        decoding: Qwen3DecodingStats = Qwen3DecodingStats()
+    ) {
         self.text = text
         self.detectedLanguage = detectedLanguage
         self.processingSeconds = processingSeconds
         self.audioDurationSeconds = audioDurationSeconds
+        self.decoding = decoding
     }
 }
 
