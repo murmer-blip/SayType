@@ -75,6 +75,7 @@ enum LogWriterChecks {
         checkBlockedBackupLosesNothing()
         checkSymlinkedLogIsNotRotated()
         checkTwoWritersShareOneLog()
+        checkHeldLockDefersRotation()
     }
 
     /// Every line written with this timestamp is 22 bytes plus the message.
@@ -168,11 +169,24 @@ enum LogWriterChecks {
             try! FileManager.default.createDirectory(at: writer.backupURL, withIntermediateDirectories: true)
             let expected = (1...50).map { "line-\($0)" }
             for message in expected { writer.write(message, timestamp: timestamp) }
+
+            // flush() closes the descriptor, which would release a leaked lock. Look for one before that.
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !FileManager.default.fileExists(atPath: logURL.path) || messages(in: logURL) != expected {
+                expect(ContinuousClock.now < deadline)
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            let probe = open(logURL.path, O_RDONLY | O_CLOEXEC)
+            expect(probe >= 0)
+            expect(flock(probe, LOCK_EX | LOCK_NB) == 0)
+            expect(flock(probe, LOCK_UN) == 0)
+            close(probe)
+
             writer.flush()
             expect(messages(in: logURL) == expected)
             expect(try! FileManager.default.contentsOfDirectory(atPath: writer.backupURL.path).isEmpty)
 
-            // Rotation resumes once the path is free, so the failed attempts left no lock behind.
+            // Rotation resumes once the path is free.
             try! FileManager.default.removeItem(at: writer.backupURL)
             writer.write("unblocked", timestamp: timestamp)
             writer.flush()
@@ -221,6 +235,31 @@ enum LogWriterChecks {
                 expect((backup + live).sorted() == expected)
                 expect(directoryContents(of: logURL) == ["SayType.log", "SayType.log.1"])
             }
+        }
+    }
+
+    /// Stands in for another app copy that is in the middle of rotating the same log.
+    private static func checkHeldLockDefersRotation() {
+        withTemporaryLog { logURL in
+            let writer = AsyncFileLogWriter(url: logURL, maxBytes: 100)
+            let expected = (1...20).map { "line-\($0)" }
+            writer.write(expected[0], timestamp: timestamp)
+            writer.flush()
+
+            let holder = open(logURL.path, O_RDONLY | O_CLOEXEC)
+            expect(holder >= 0)
+            expect(flock(holder, LOCK_EX | LOCK_NB) == 0)
+            for message in expected[1...] { writer.write(message, timestamp: timestamp) }
+            writer.flush()
+            expect(messages(in: logURL) == expected)
+            expect(!FileManager.default.fileExists(atPath: writer.backupURL.path))
+
+            expect(flock(holder, LOCK_UN) == 0)
+            close(holder)
+            writer.write("unlocked", timestamp: timestamp)
+            writer.flush()
+            expect(messages(in: writer.backupURL) == expected)
+            expect(messages(in: logURL) == ["unlocked"])
         }
     }
 
