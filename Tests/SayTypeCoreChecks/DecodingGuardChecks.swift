@@ -191,6 +191,36 @@ enum DecodingGuardChecks {
         expect(shortestLoop?.exact == "Okay. Go")
         expect(shortestLoop?.trimmed == "Okay. Go.")
 
+        // A "." inside a number, address, or file name is not a sentence end.
+        let decimalList = keptText(words(["It", "'s"], [" ", "3", ".", "5", ","]))
+        expect(decimalList?.exact == "It's 3.5,")
+        expect(decimalList?.trimmed == decimalList?.exact)
+        let addressList = keptText(words(["So"], [" ", "1", "9", "2", ".", "1", "6", "8", ".", "1", ".", "1", ","]))
+        expect(addressList?.exact == "So 192.168.1.1,")
+        expect(addressList?.trimmed == addressList?.exact)
+        let chineseDecimalList = keptText(words(["大概", "是"], ["3", ".", "5", "，"]))
+        expect(chineseDecimalList?.exact == "大概是3.5，")
+        expect(chineseDecimalList?.trimmed == chineseDecimalList?.exact)
+        let fileNameList = keptText(words(["Open"], [" Say", "Type", ".", "log", ","]))
+        expect(fileNameList?.exact == "Open SayType.log,")
+        expect(fileNameList?.trimmed == fileNameList?.exact)
+
+        // The search passes over the decimal point to reach the shared full stop.
+        let sharedDecimalEnding = keptText(words(
+            ["That", " costs", " ", "3", ".", "5", " million", "."],
+            [" It", " costs", " ", "3", ".", "5", " million", "."]
+        ))
+        expect(sharedDecimalEnding?.exact == "That costs 3.5 million. It")
+        expect(sharedDecimalEnding?.trimmed == "That costs 3.5 million. It costs 3.5 million.")
+
+        // Chinese has no space after ".", so Chinese text, including numerals, still follows a sentence end.
+        let stopBeforeChinese = keptText(words(["Okay", "."], ["我", "走", "了", "."]))
+        expect(stopBeforeChinese?.exact == "Okay.我走了")
+        expect(stopBeforeChinese?.trimmed == "Okay.我走了.")
+        let stopBeforeChineseNumeral = keptText(words(["Okay", "."], ["三", "个", "人", "."]))
+        expect(stopBeforeChineseNumeral?.exact == "Okay.三个人")
+        expect(stopBeforeChineseNumeral?.trimmed == "Okay.三个人.")
+
         // A kept copy that already ends a sentence gains no second mark.
         let alreadyEnded = keptText(words(["Okay", "."], [" Go", " now", "?", "."]))
         expect(alreadyEnded?.exact == "Okay. Go now?")

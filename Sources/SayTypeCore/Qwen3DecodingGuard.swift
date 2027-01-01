@@ -139,7 +139,12 @@ public enum Qwen3DecodingGuard {
 
         func isSentenceEnd(_ index: Int) -> Bool {
             let text = decode([tokenIds[index]])
-            return !text.isEmpty && text.allSatisfy { ".?!。？！".contains($0) }
+            guard !text.isEmpty, text.allSatisfy({ ".?!。？！".contains($0) }) else { return false }
+            // "3.5" and "SayType.log" split at the ".". Only ASCII continues them: Chinese text can
+            // directly follow a full stop, and `isNumber` is also true for numerals such as "三".
+            guard text.last == ".", index + 1 < tokenIds.count,
+                  let next = decode([tokenIds[index + 1]]).first else { return true }
+            return !(next.isASCII && (next.isNumber || next.isLetter))
         }
         // If the loop opens the transcript or follows a finished sentence, no earlier text lent it an
         // ending, and the next sentence end would belong to the second copy.
