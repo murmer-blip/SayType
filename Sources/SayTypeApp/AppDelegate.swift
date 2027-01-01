@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var coordinator: DictationCoordinator?
     private var applePrewarmTask: Task<Void, Never>?
     private let walkthroughController = WalkthroughController()
+    private var recordingPill: RecordingPillController?
     private var accessibilityTimer: Timer?
 
     #if SAYTYPE_MLX
@@ -55,6 +56,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         coordinator.onModeChanged = { [weak self] newMode in
             self?.handleModeChanged(to: newMode)
+        }
+
+        let recordingPill = RecordingPillController()
+        self.recordingPill = recordingPill
+        coordinator.onPillStateChanged = { [weak recordingPill] state in
+            recordingPill?.render(state)
+        }
+        coordinator.onStatusNoticeChanged = { [weak statusItemController] notice in
+            statusItemController?.setStatusNotice(notice)
+        }
+        statusItemController.setDeliveryMode(coordinator.deliveryMode)
+        statusItemController.onSelectDeliveryMode = { [weak coordinator, weak statusItemController] mode in
+            guard let coordinator else { return }
+            coordinator.setDeliveryMode(mode)
+            statusItemController?.setDeliveryMode(coordinator.deliveryMode)
         }
 
         statusItemController.onToggle = { [weak coordinator] in

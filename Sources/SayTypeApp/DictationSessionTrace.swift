@@ -23,7 +23,7 @@ final class DictationSessionTrace {
 
     static func begin(
         mode: DictationMode,
-        deliveryMode: DictationDeliveryMode = .pasteAtEnd,
+        deliveryMode: DictationDeliveryMode,
         defaults: UserDefaults
     ) -> DictationSessionTrace? {
         let options = DebugCaptureOptions.current(in: defaults)

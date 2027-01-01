@@ -21,6 +21,11 @@ struct SayTypeCaptureChecks {
         var failsToStart = false
         var failsToStop = false
         var onError: ((Error) -> Void)?
+        var onCommit: ((String) -> Void)?
+        var onAudioLevel: (@MainActor @Sendable (Float) -> Void)?
+        private(set) var deliveryMode: DictationDeliveryMode?
+        /// Committed during `stop`, before the tail is returned.
+        var commitsWhileStopping: [String] = []
         /// Outlives `trace` only if something leaks it.
         weak var lastTrace: DictationSessionTrace?
         private(set) var trace: DictationSessionTrace?
@@ -32,9 +37,17 @@ struct SayTypeCaptureChecks {
         }
 
         func start(
-            trace: DictationSessionTrace?, partial: @escaping (String) -> Void, onError: @escaping (Error) -> Void
+            deliveryMode: DictationDeliveryMode,
+            trace: DictationSessionTrace?,
+            onCommit: @escaping (String) -> Void,
+            partial: @escaping (String) -> Void,
+            onAudioLevel: @escaping @MainActor @Sendable (Float) -> Void,
+            onError: @escaping (Error) -> Void
         ) async throws {
             await cancel()
+            self.deliveryMode = deliveryMode
+            self.onCommit = onCommit
+            self.onAudioLevel = onAudioLevel
             self.trace = trace
             lastTrace = trace
             self.onError = onError
@@ -46,6 +59,7 @@ struct SayTypeCaptureChecks {
             let trace = self.trace
             self.trace = nil
             trace?.samples = samples
+            commitsWhileStopping.forEach { onCommit?($0) }
             await Task.yield()
             if failsToStop { throw EngineFailure() }
             trace?.rawTranscript = transcript
@@ -73,13 +87,28 @@ struct SayTypeCaptureChecks {
         private var seen: Set<String> = []
         private var coordinator: DictationCoordinator!
 
-        init(sampleCount: Int, limits: DebugSessionStore.Limits = .init()) {
+        /// What each synthetic Command-V found on the pasteboard.
+        private(set) var pasted: [String] = []
+        private(set) var pillStates: [RecordingPillState] = []
+        private(set) var notice: String?
+        var frontmost: pid_t = 100
+        let workspace = NotificationCenter()
+        var currentState: SayTypeState { state }
+        var clipboard: String? { board.string(forType: .string) }
+
+        init(
+            sampleCount: Int,
+            limits: DebugSessionStore.Limits = .init(),
+            deliveryMode: DictationDeliveryMode = .pasteAtEnd,
+            liveRestoreDelay: Duration = .zero
+        ) {
             directory = root.appendingPathComponent("sessions", isDirectory: true)
             try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             // A suite named by path keeps its plist out of the user's Preferences folder.
             suite = root.appendingPathComponent("defaults").path
             defaults = UserDefaults(suiteName: suite)!
             DictationModePreferences.set(.bilingual, in: defaults)
+            DictationDeliveryModePreferences.set(deliveryMode, in: defaults)
             engine = FakeEngine(sampleCount: sampleCount)
             coordinator = DictationCoordinator(
                 bilingualService: engine,
@@ -102,8 +131,29 @@ struct SayTypeCaptureChecks {
                     self.store = store
                     return store
                 },
+                makeEmitter: { [unowned self] isTargetActive, awaitPriorRestore in
+                    StreamingTextEmitter(
+                        pasteboard: board,
+                        timing: StreamingPasteTiming(
+                            settleDelay: .zero, interKeyDelay: .zero, minimumChunkSpacing: .zero,
+                            restoreDelay: liveRestoreDelay
+                        ),
+                        isAccessibilityTrusted: { true },
+                        isTargetActive: isTargetActive,
+                        awaitPriorRestore: awaitPriorRestore,
+                        sendPaste: { [unowned self] in
+                            if pasteFails { throw PasteError.eventCreationFailed }
+                            pastedAt = .now
+                            pasted.append(board.string(forType: .string) ?? "")
+                        }
+                    )
+                },
+                frontmostProcessID: { [unowned self] in frontmost },
+                workspaceNotifications: workspace,
                 stateChanged: { [unowned self] in state = $0 }
             )
+            coordinator.onPillStateChanged = { [unowned self] in pillStates.append($0) }
+            coordinator.onStatusNoticeChanged = { [unowned self] in notice = $0 }
             SayTypeCaptureChecks.cleanup = { [root, board] in
                 try? FileManager.default.removeItem(at: root)
                 board.releaseGlobally()
@@ -121,7 +171,7 @@ struct SayTypeCaptureChecks {
             defaults.set(audio, forKey: DebugCaptureOptions.audioKey)
         }
 
-        private func wait(_ done: () -> Bool) async {
+        func wait(_ done: () -> Bool) async {
             let deadline = ContinuousClock.now + .seconds(10)
             while !done() {
                 SayTypeCaptureChecks.expect(ContinuousClock.now < deadline, "timed out waiting for the coordinator")
@@ -151,6 +201,41 @@ struct SayTypeCaptureChecks {
         func interrupt() async {
             engine.onError?(EngineFailure())
             await wait { isSettled }
+        }
+
+        /// Lets queued main-actor work run.
+        func settle() async { for _ in 0..<200 { await Task.yield() } }
+
+        func activate(_ processID: pid_t) async {
+            frontmost = processID
+            workspace.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
+            try? await Task.sleep(for: .milliseconds(20)) // Delivered through the main queue.
+            await settle()
+        }
+
+        func copy(_ text: String) {
+            board.clearContents()
+            board.setString(text, forType: .string)
+        }
+
+        @discardableResult
+        func setDeliveryMode(_ mode: DictationDeliveryMode) -> Bool { coordinator.setDeliveryMode(mode) }
+
+        func toggle() { coordinator.toggle() }
+        func setFailure(_ message: String) { coordinator.setFailure(message) }
+        func readyForModalAlert() async -> Bool { await coordinator.readyForModalAlert() }
+
+        func deferQuit(_ reply: @escaping @MainActor () -> Void = {}) -> Bool {
+            coordinator.deferTerminationIfPasting(reply)
+        }
+
+        /// Asks again after each reply, like `AppDelegate.applicationShouldTerminate`.
+        func quit() async {
+            while true {
+                var replied = false
+                guard deferQuit({ replied = true }) else { return }
+                await wait { replied }
+            }
         }
 
         func drain() { store?.flush() }
@@ -196,6 +281,9 @@ struct SayTypeCaptureChecks {
         checkStreamingBuffer()
         await checkLiveTypingSession()
         try await checkSegmentPipeline()
+        try await checkLiveTyping()
+        try await checkLiveTypingInterruptions()
+        await checkLiveTypingQuitAndAlerts()
         await checkStopToPasteLatency()
         AppLog.flush()
         print("SayTypeCaptureChecks: all checks passed")
@@ -369,6 +457,8 @@ struct SayTypeCaptureChecks {
         }
         defer { cleanup(); cleanup = {} }
         DictationModePreferences.set(.bilingual, in: defaults)
+        // The default, `.continual`, would type into whichever app is really frontmost.
+        DictationDeliveryModePreferences.set(.pasteAtEnd, in: defaults)
         board.clearContents()
         board.setString("Original", forType: .string)
 
@@ -797,6 +887,223 @@ struct SayTypeCaptureChecks {
             "wrong decoding stats"
         )
         print("Segment pipeline keeps order, joins queued phrases up to 30 s, and returns the tail")
+    }
+
+    @MainActor
+    static func checkLiveTyping() async throws {
+        let h = Harness(sampleCount: 16_000, deliveryMode: .continual)
+        defer { h.finish() }
+        h.copy("user clipboard")
+        h.set(sessions: true, audio: false)
+
+        await h.start()
+        expect(h.engine.deliveryMode == .continual, "the engine got the wrong delivery mode")
+        expect(h.pillStates.prefix(2) == [.preparing, .listening(badge: "", level: 0)], "wrong first pill states")
+        expect(!h.setDeliveryMode(.pasteAtEnd), "the delivery mode changed while recording")
+        h.engine.onAudioLevel?(0.5)
+        expect(h.pillStates.last == .listening(badge: "", level: 0.5), "the level did not reach the pill")
+        h.engine.onCommit?("One.")
+        h.engine.onCommit?(" Two.")
+        await h.settle()
+        expect(h.pasted.count == 2, "phrases were not typed while recording")
+        if case .recording = h.currentState {} else { expect(false, "typing left the recording state") }
+
+        // Commits made during stop come before the tail.
+        h.engine.commitsWhileStopping = [" Three."]
+        h.engine.transcript = " \(transcript)"
+        await h.stop()
+        h.engine.commitsWhileStopping = []
+        await h.quit()
+        expect(h.clipboard == "user clipboard", "the clipboard was not restored")
+        var record = try h.record(h.newFiles().json[0])
+        func typed(_ text: String) -> String {
+            TranscriptCapitalization.applyingCapsLock(to: text, enabled: record["capsLock"] as! Bool)
+        }
+        expect(h.pasted == ["One.", " Two.", " Three.", " \(transcript)"].map(typed), "wrong order: \(h.pasted.count)")
+        expect(record["outcome"] as? String == "pasted", "wrong live outcome")
+        expect(record["deliveryMode"] as? String == "continual", "missing delivery mode")
+        expect(record["pastedText"] as? String == h.pasted.joined(), "wrong live pasted text")
+        expect((record["stopToPasteMs"] as? Double ?? -1) > 0, "missing live stopToPasteMs")
+        let live = record["liveTyping"] as? [String: Any]
+        expect(live?["segments"] as? Int == 4 && live?["deliveredSegments"] as? Int == 4, "wrong live counts")
+        expect(h.pillStates.suffix(2) == [.finishing, .finished], "wrong last pill states")
+
+        // Nothing after stop: no latency to report.
+        h.engine.transcript = ""
+        await h.start()
+        h.engine.onCommit?("Only.")
+        await h.settle()
+        await h.stop()
+        record = try h.record(h.newFiles().json[0])
+        expect(record["outcome"] as? String == "pasted" && record["stopToPasteMs"] == nil, "latency without a tail")
+
+        // Silence.
+        await h.start(); await h.stop()
+        record = try h.record(h.newFiles().json[0])
+        expect(record["outcome"] as? String == "empty", "silence must be empty")
+
+        // A late callback from a finished dictation is ignored.
+        let lateCommit = h.engine.onCommit, lateError = h.engine.onError
+        await h.start()
+        let before = h.pasted.count
+        lateCommit?("late"); lateError?(EngineFailure())
+        await h.settle()
+        expect(h.pasted.count == before, "a finished dictation typed text")
+        if case .recording = h.currentState {} else { expect(false, "a finished dictation stopped a new one") }
+        await h.stop()
+        h.engine.transcript = transcript
+    }
+
+    @MainActor
+    static func checkLiveTypingInterruptions() async throws {
+        let h = Harness(sampleCount: 16_000, deliveryMode: .continual)
+        defer { h.finish() }
+        h.set(sessions: true, audio: false)
+        h.engine.transcript = ""
+
+        // Leaving pauses, returning types the held text in order.
+        h.copy("user clipboard")
+        await h.start()
+        h.engine.onCommit?("a")
+        await h.settle()
+        await h.activate(200)
+        expect(h.pillStates.last == .paused(reason: .windowSwitched), "the pill does not show the pause")
+        expect(h.notice == "Window switched — live typing paused", "the menu does not show the pause")
+        h.engine.onCommit?("b"); h.engine.onCommit?("c")
+        await h.settle()
+        expect(h.pasted.count == 1, "typed into the wrong app")
+        await h.activate(100)
+        expect(h.pasted.map { $0.lowercased() } == ["a", "b", "c"], "held text was lost or reordered")
+        expect(h.notice == nil && h.pillStates.last == .listening(badge: "", level: 0), "the pause was not cleared")
+
+        // Stopping elsewhere types nothing more and restores the clipboard.
+        await h.activate(200)
+        h.engine.onCommit?("d")
+        h.engine.transcript = "tail"
+        await h.stop()
+        h.engine.transcript = ""
+        expect(h.pasted.count == 3, "stop typed into the wrong app")
+        let stopped = "Stopped — focus changed, remaining text not pasted"
+        expect(h.currentState == .failed(message: stopped), "wrong focus message")
+        expect(h.pillStates.last == .failed(message: stopped), "the pill does not explain the stop")
+        await h.quit()
+        expect(h.clipboard == "user clipboard", "focus stop did not restore the clipboard")
+        var record = try h.record(h.newFiles().json[0])
+        var live = record["liveTyping"] as? [String: Any]
+        expect(record["outcome"] as? String == "paste_failed", "wrong focus outcome")
+        expect((record["pastedText"] as? String)?.lowercased() == "abc", "wrong typed text after focus stop")
+        expect(live?["undeliveredCharacters"] as? Int == 5 && live?["windowSwitchPauses"] as? Int == 2, "wrong counts")
+
+        // The user's copy always wins, including on stop.
+        h.frontmost = 100
+        await h.start()
+        h.engine.onCommit?("a")
+        await h.settle()
+        h.copy("copied meanwhile")
+        h.engine.onCommit?("b")
+        await h.settle()
+        expect(h.pillStates.last == .paused(reason: .clipboardChanged), "the pill does not show the copy")
+        expect(h.notice == "Clipboard changed — live typing paused", "the menu does not show the copy")
+        await h.activate(200); await h.activate(100)
+        expect(h.pasted.count == 4, "typing resumed after the user copied")
+        await h.stop()
+        await h.quit()
+        expect(h.clipboard == "copied meanwhile", "the user's copy was replaced")
+        record = try h.record(h.newFiles().json[0])
+        live = record["liveTyping"] as? [String: Any]
+        expect(live?["clipboardTaken"] as? Bool == true, "the copy was not recorded")
+
+        // A failed paste is retried with the next phrase.
+        await h.start()
+        h.pasteFails = true
+        h.engine.onCommit?("x")
+        await h.settle()
+        expect(h.pillStates.last == .paused(reason: .pasteFailed), "a failed paste was hidden")
+        h.pasteFails = false
+        h.engine.onCommit?("y")
+        await h.settle()
+        expect(h.pasted.suffix(2).map { $0.lowercased() } == ["x", "y"], "a failed phrase was lost")
+
+        // Losing the microphone keeps typed text and restores the clipboard.
+        await h.interrupt()
+        await h.quit()
+        expect(h.currentState == .failed(message: "Dictation ended early. engine failed"), "wrong interruption message")
+        expect(h.clipboard == "copied meanwhile", "interruption did not restore the clipboard")
+        record = try h.record(h.newFiles().json[0])
+        expect(record["outcome"] as? String == "interrupted", "wrong interruption outcome")
+        expect((record["pastedText"] as? String)?.lowercased() == "xy", "interruption lost the typed text")
+
+        // Recognition fails on stop: what was recognized before is still typed.
+        await h.start()
+        h.engine.failsToStop = true
+        h.engine.commitsWhileStopping = ["z"]
+        await h.stop()
+        h.engine.failsToStop = false
+        h.engine.commitsWhileStopping = []
+        expect(h.pasted.last?.lowercased() == "z", "text recognized before the failure was lost")
+        record = try h.record(h.newFiles().json[0])
+        expect(record["outcome"] as? String == "transcription_failed", "wrong failure outcome")
+    }
+
+    /// Quit and modal alerts treat live typing like a classic paste.
+    @MainActor
+    static func checkLiveTypingQuitAndAlerts() async {
+        let h = Harness(sampleCount: 16, deliveryMode: .continual, liveRestoreDelay: .milliseconds(100))
+        defer { h.finish() }
+        h.engine.transcript = ""
+        h.copy("user clipboard")
+        expect(!h.deferQuit(), "an idle app must quit at once")
+        await h.start()
+        expect(!h.deferQuit(), "a dictation that typed nothing must not delay Quit")
+
+        // Quit while recording: one reply, no more text, no new dictation, clipboard back.
+        h.engine.onCommit?("a")
+        await h.settle()
+        expect(h.pasted.count == 1 && h.clipboard != "user clipboard", "the phrase was not typed")
+        expect(await !h.readyForModalAlert(), "an alert may interrupt live typing")
+        var replies: [String] = []
+        expect(h.deferQuit { replies.append("first") }, "Quit must wait for the clipboard")
+        expect(h.deferQuit { replies.append("second") }, "a repeated Quit must wait too")
+        h.engine.onCommit?("dropped")
+        h.toggle()
+        expect(replies.isEmpty, "Quit did not wait")
+        await h.wait { !replies.isEmpty }
+        expect(replies == ["second"], "repeated Quits must get one reply")
+        expect(h.pasted.count == 1, "text was typed after Quit")
+        expect(h.clipboard == "user clipboard", "Quit abandoned the clipboard")
+        expect(h.currentState == .idle && !h.deferQuit(), "the second Quit must go through")
+
+        // Quit during the restore window after a normal stop.
+        await h.start()
+        h.engine.onCommit?("b")
+        await h.settle()
+        await h.stop()
+        expect(h.clipboard != "user clipboard", "the read window was cut short")
+        await h.quit()
+        expect(h.clipboard == "user clipboard", "Quit cut the restore window short")
+
+        // An alert waits for the same window and is then allowed.
+        await h.start()
+        h.engine.onCommit?("c")
+        await h.settle()
+        await h.stop()
+        expect(await h.readyForModalAlert(), "the alert was lost")
+        expect(h.clipboard == "user clipboard", "an alert may open before the clipboard is restored")
+
+        // `setFailure` ends the busy state, not the dictation. Alerts still wait, and the next
+        // dictation must not take the previous text for the user's clipboard.
+        await h.start()
+        h.engine.onCommit?("d")
+        await h.settle()
+        h.setFailure("Hotkey unavailable")
+        expect(await !h.readyForModalAlert(), "an alert may interrupt live typing after a hotkey failure")
+        await h.start()
+        h.engine.onCommit?("e")
+        await h.settle()
+        await h.stop()
+        await h.quit()
+        expect(h.clipboard == "user clipboard", "dictated text was taken for the user's clipboard")
+        print("Quit and modal alerts wait for live typing")
     }
 
     /// P7: capture off and on interleaved with a 10-minute recording, the longest the recorder allows.
