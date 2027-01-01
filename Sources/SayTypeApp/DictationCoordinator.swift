@@ -12,7 +12,9 @@ final class DictationCoordinator {
 
     private let nativeService: NativeDictationService
     private let bilingualService: (any DictationEngine)?
-    private let pasteService = PasteService()
+    private let pasteService: PasteService
+    private let requestMicrophoneAccess: @MainActor () async throws -> Void
+    private let makeDebugStore: @MainActor () -> DebugSessionStore
     private let isBilingualModelInstalled: () -> Bool
     private let defaults: UserDefaults
     private let stateChanged: (SayTypeState) -> Void
@@ -23,6 +25,9 @@ final class DictationCoordinator {
     private var capsLockEnabledAtRecordingStart = false
     private var sessionEngine: (any DictationEngine)?
     private var pendingModeAfterIdle: DictationMode?
+    private var sessionTrace: DictationSessionTrace?
+    /// Created by the first captured dictation, so it never exists while capture is off.
+    private lazy var debugStore = makeDebugStore()
 
     private(set) var currentMode: DictationMode
 
@@ -39,12 +44,22 @@ final class DictationCoordinator {
         bilingualService: (any DictationEngine)? = nil,
         isBilingualModelInstalled: @escaping () -> Bool = { false },
         defaults: UserDefaults = .standard,
+        pasteService: PasteService = PasteService(),
+        requestMicrophoneAccess: @escaping @MainActor () async throws -> Void = {
+            try await PermissionPrompter.requestMicrophoneAccess()
+        },
+        makeDebugStore: @escaping @MainActor () -> DebugSessionStore = {
+            DebugSessionStore(log: { AppLog.write($0) })
+        },
         stateChanged: @escaping (SayTypeState) -> Void
     ) {
         self.nativeService = nativeService
         self.bilingualService = bilingualService
         self.isBilingualModelInstalled = isBilingualModelInstalled
         self.defaults = defaults
+        self.pasteService = pasteService
+        self.requestMicrophoneAccess = requestMicrophoneAccess
+        self.makeDebugStore = makeDebugStore
         self.stateChanged = stateChanged
 
         let savedMode = DictationModePreferences.current(in: defaults)
@@ -177,6 +192,9 @@ final class DictationCoordinator {
 
         let engine = activeEngine
         sessionEngine = engine
+        let trace = DictationSessionTrace.begin(mode: currentMode, defaults: defaults)
+        trace?.capsLock = capsLockEnabledAtRecordingStart
+        sessionTrace = trace
         do {
             AppLog.write("start recording requested mode=\(currentMode.rawValue)")
             publish(.preparing)
@@ -184,9 +202,10 @@ final class DictationCoordinator {
                 try await PermissionPrompter.requestSpeechAuthorization()
                 AppLog.write("speech permission ok")
             }
-            try await PermissionPrompter.requestMicrophoneAccess()
+            try await requestMicrophoneAccess()
             AppLog.write("microphone permission ok")
             try await engine.start(
+                trace: trace,
                 partial: { [weak self] text in
                     self?.publish(.recording(partialText: text))
                 },
@@ -198,24 +217,34 @@ final class DictationCoordinator {
             publish(.recording(partialText: ""))
         } catch {
             sessionEngine = nil
+            sessionTrace = nil
             capsLockEnabledAtRecordingStart = false
             logError("start recording failed", error: error)
             await engine.cancel()
             publish(.failed(message: friendly(error)))
+            submit(trace, outcome: .startFailed, error: error)
         }
     }
 
     private func handleRuntimeRecordingFailure(_ error: Error) {
         guard case .recording = state, let engine = sessionEngine else { return }
+        let trace = sessionTrace
         sessionEngine = nil
+        sessionTrace = nil
         capsLockEnabledAtRecordingStart = false
         logError("recording interrupted", error: error)
         pendingCancelTask = Task { await engine.cancel() }
         publish(.failed(message: friendly(error)))
+        submit(trace, outcome: .interrupted, error: error)
     }
 
     private func stopAndPaste() async {
         guard case .recording = state, let engine = sessionEngine else { return }
+        let stopRequestedAt = ContinuousClock.now
+        // Taken before the first await, so a later dictation can never be mixed into this one.
+        let trace = sessionTrace
+        sessionTrace = nil
+        var failureOutcome = DebugSessionRecord.Outcome.transcriptionFailed
         let partial = engine.currentText
         do {
             AppLog.write("stop recording requested mode=\(currentMode.rawValue)")
@@ -239,20 +268,44 @@ final class DictationCoordinator {
             guard !text.isEmpty else {
                 publish(.finished(text: ""))
                 scheduleReset()
+                submit(trace, outcome: .empty)
                 return
             }
+            failureOutcome = .pasteFailed
             publish(.pasting(text: text))
             try await pasteService.copyAndPaste(text)
-            AppLog.write("paste posted chars=\(text.count)")
+            let stopToPasteMs = (ContinuousClock.now - stopRequestedAt) / .milliseconds(1)
+            AppLog.write("paste posted chars=\(text.count) stopToPasteMs=\(Int(stopToPasteMs))")
             publish(.finished(text: text))
             scheduleReset()
+            submit(trace, outcome: .pasted, pastedText: text, stopToPasteMs: stopToPasteMs)
         } catch {
             sessionEngine = nil
             capsLockEnabledAtRecordingStart = false
             logError("stop recording failed", error: error)
             await engine.cancel()
             publish(.failed(message: friendly(error)))
+            submit(trace, outcome: failureOutcome, error: error)
         }
+    }
+
+    /// Hands a finished dictation to the background writer. Called only after the paste or failure.
+    private func submit(
+        _ trace: DictationSessionTrace?,
+        outcome: DebugSessionRecord.Outcome,
+        error: Error? = nil,
+        pastedText: String? = nil,
+        stopToPasteMs: Double? = nil
+    ) {
+        guard let trace else { return }
+        debugStore.submit(
+            trace.makeCapture(
+                outcome: outcome,
+                failureReason: error.map(friendly),
+                pastedText: pastedText,
+                stopToPasteMs: stopToPasteMs
+            )
+        )
     }
 
     private func publish(_ newState: SayTypeState) {

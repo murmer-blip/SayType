@@ -8,7 +8,11 @@ import SayTypeQwenASR
 protocol DictationEngine: AnyObject {
     var requiresSpeechAuthorization: Bool { get }
     var currentText: String { get }
-    func start(partial: @escaping (String) -> Void, onError: @escaping (Error) -> Void) async throws
+    func start(
+        trace: DictationSessionTrace?,
+        partial: @escaping (String) -> Void,
+        onError: @escaping (Error) -> Void
+    ) async throws
     func stop(onLoadingModel: @escaping (Bool) -> Void) async throws -> String
     func cancel() async
 }
@@ -21,6 +25,7 @@ final class BilingualDictationService: DictationEngine {
     private var vocabulary = DomainVocabulary.builtIn
     private var reloadTask: Task<Void, Error>?
     private var hasActiveSessionLease = false
+    private var trace: DictationSessionTrace?
 
     var requiresSpeechAuthorization: Bool { false }
     var currentText: String { "" }
@@ -32,15 +37,22 @@ final class BilingualDictationService: DictationEngine {
         )
     }
 
-    func start(partial: @escaping (String) -> Void, onError: @escaping (Error) -> Void) async throws {
+    func start(
+        trace: DictationSessionTrace?,
+        partial: @escaping (String) -> Void,
+        onError: @escaping (Error) -> Void
+    ) async throws {
         _ = partial
         await cancel()
+        self.trace = trace
         vocabulary = VocabularyStore.load()
 
         await acquireSessionLease()
         do {
             try recorder.start(onFailure: onError)
+            trace?.microphone = recorder.selectedInput
         } catch {
+            trace?.microphone = recorder.selectedInput
             await releaseSessionLease()
             throw error
         }
@@ -53,6 +65,10 @@ final class BilingualDictationService: DictationEngine {
 
     func stop(onLoadingModel: @escaping (Bool) -> Void) async throws -> String {
         let samples = recorder.stop()
+        let trace = self.trace
+        self.trace = nil
+        trace?.microphone = recorder.selectedInput // The input can change while recording.
+        trace?.samples = samples
         let pendingReload = reloadTask
         reloadTask = nil
 
@@ -91,7 +107,15 @@ final class BilingualDictationService: DictationEngine {
             AppLog.write(
                 "bilingual transcribe audioSec=\(String(format: "%.2f", output.audioDurationSeconds)) procSec=\(String(format: "%.2f", output.processingSeconds)) lang=\(Qwen3DecodingStats.logSafeLanguage(output.detectedLanguage)) chars=\(output.text.count) \(output.decoding.logDescription)"
             )
-            return BilingualTranscriptPostProcessor.process(output.text, vocabulary: vocabulary)
+            trace?.decoding = DebugSessionRecord.Decoding(
+                stats: output.decoding,
+                detectedLanguage: output.detectedLanguage,
+                processingSeconds: output.processingSeconds
+            )
+            trace?.rawTranscript = output.text
+            let processed = BilingualTranscriptPostProcessor.process(output.text, vocabulary: vocabulary)
+            trace?.processedTranscript = processed
+            return processed
         } catch {
             await releaseSessionLease()
             throw error
@@ -100,6 +124,7 @@ final class BilingualDictationService: DictationEngine {
 
     func cancel() async {
         recorder.cancel()
+        trace = nil
         reloadTask?.cancel()
         reloadTask = nil
         await releaseSessionLease()

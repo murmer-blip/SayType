@@ -37,6 +37,9 @@ final class NativeDictationService: DictationEngine {
     private var cachedRawText: String?
     private var cachedRewrittenText = ""
     private var partialHandler: ((String) -> Void)?
+    private var trace: DictationSessionTrace?
+    /// Exists only while a trace does.
+    private var debugTap: DebugAudioTap?
 
     var currentText: String {
         let rawText = assembler.text
@@ -50,9 +53,14 @@ final class NativeDictationService: DictationEngine {
         return rewritten
     }
 
-    func start(partial: @escaping (String) -> Void, onError: @escaping (Error) -> Void) async throws {
+    func start(
+        trace: DictationSessionTrace?,
+        partial: @escaping (String) -> Void,
+        onError: @escaping (Error) -> Void
+    ) async throws {
         _ = onError
         await cancel()
+        self.trace = trace
         partialHandler = partial
         assembler.reset()
         vocabulary = VocabularyStore.load()
@@ -77,6 +85,7 @@ final class NativeDictationService: DictationEngine {
         }
 
         let selectedInput = try CoreAudioInputDevice.applyPreferredInput(to: engine)
+        trace?.microphone = selectedInput
         AppLog.write(
             "selected input \(selectedInput.name) transport=\(selectedInput.transport.rawValue) default=\(selectedInput.isDefault)"
         )
@@ -121,10 +130,15 @@ final class NativeDictationService: DictationEngine {
             try await analyzer.start(inputSequence: analyzerInput.stream)
         }
 
+        debugTap = trace == nil ? nil : DebugAudioTap(inputFormat: naturalFormat)
         installAnalyzerTap(
             on: input,
             format: naturalFormat,
-            sink: AnalyzerInputSink(converter: converter, continuation: analyzerInput.continuation)
+            sink: AnalyzerInputSink(
+                converter: converter,
+                continuation: analyzerInput.continuation,
+                debugTap: debugTap
+            )
         )
         tapInstalled = true
 
@@ -136,6 +150,7 @@ final class NativeDictationService: DictationEngine {
     func stop(onLoadingModel: @escaping (Bool) -> Void) async throws -> String {
         _ = onLoadingModel
         teardownEngine()
+        trace?.samples = debugTap?.takeAllSamples() ?? []
         continuation?.finish()
 
         try await analyzer?.finalizeAndFinishThroughEndOfInput()
@@ -145,6 +160,8 @@ final class NativeDictationService: DictationEngine {
         await resultsTask?.value
 
         let text = currentText
+        trace?.rawTranscript = assembler.text
+        trace?.processedTranscript = text
         clearSession()
         return text
     }
@@ -174,6 +191,8 @@ final class NativeDictationService: DictationEngine {
         analysisTask = nil
         resultsTask = nil
         partialHandler = nil
+        trace = nil
+        debugTap = nil
         invalidateRewriteCache()
     }
 
@@ -253,13 +272,20 @@ private func installAnalyzerTap(
 private final class AnalyzerInputSink: @unchecked Sendable {
     private let converter: PCMBufferConverter
     private let continuation: AsyncStream<AnalyzerInput>.Continuation
+    private let debugTap: DebugAudioTap?
 
-    init(converter: PCMBufferConverter, continuation: AsyncStream<AnalyzerInput>.Continuation) {
+    init(
+        converter: PCMBufferConverter,
+        continuation: AsyncStream<AnalyzerInput>.Continuation,
+        debugTap: DebugAudioTap?
+    ) {
         self.converter = converter
         self.continuation = continuation
+        self.debugTap = debugTap
     }
 
     func receive(_ buffer: AVAudioPCMBuffer) {
+        debugTap?.receive(buffer)
         guard let prepared = converter.convert(buffer) else {
             return
         }

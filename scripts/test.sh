@@ -42,3 +42,35 @@ swiftc -target "$TARGET" -swift-version 6 -O -parse-as-library \
   Tests/SayTypePerfChecks/*.swift \
   -o "$OPT_DIR/SayTypePerfChecks"
 "$OPT_DIR/SayTypePerfChecks"
+
+swiftc -target "$TARGET" -swift-version 6 -O -parse-as-library \
+  -I "$OPT_DIR" -L "$OPT_DIR" -lSayTypeCore \
+  Sources/SayTypeApp/AppLog.swift \
+  Sources/SayTypeApp/CoreAudioInputDevice.swift \
+  Sources/SayTypeApp/DebugAudioTap.swift \
+  Sources/SayTypeApp/DictationConfiguration.swift \
+  Sources/SayTypeApp/DictationCoordinator.swift \
+  Sources/SayTypeApp/DictationEngine.swift \
+  Sources/SayTypeApp/DictationSessionTrace.swift \
+  Sources/SayTypeApp/KeyboardInputSource.swift \
+  Sources/SayTypeApp/NativeDictationService.swift \
+  Sources/SayTypeApp/PCMBufferConverter.swift \
+  Sources/SayTypeApp/PasteService.swift \
+  Sources/SayTypeApp/PermissionPrompter.swift \
+  Sources/SayTypeApp/SampleAccumulator.swift \
+  Sources/SayTypeApp/SpeechLocaleResolver.swift \
+  Sources/SayTypeApp/VocabularyStore.swift \
+  Tests/SayTypeCaptureChecks/main.swift \
+  -o "$OPT_DIR/SayTypeCaptureChecks"
+# A scratch home keeps the checks out of the real SayType.log.
+CFFIXED_USER_HOME="$OPT_DIR/home" "$OPT_DIR/SayTypeCaptureChecks"
+CAPTURE_LOG="$OPT_DIR/home/Library/Logs/SayType.log"
+if [[ ! -s "$CAPTURE_LOG" ]]; then
+  echo "SayTypeCaptureChecks wrote no SayType.log, so the transcript check proves nothing" >&2
+  exit 1
+fi
+# Case-insensitive because Caps Lock uppercases the pasted text.
+if grep -qi "transcript-canary" "$CAPTURE_LOG"; then
+  echo "Transcript text reached SayType.log" >&2
+  exit 1
+fi
