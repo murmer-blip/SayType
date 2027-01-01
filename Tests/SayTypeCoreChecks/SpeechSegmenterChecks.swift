@@ -17,6 +17,10 @@ enum SpeechSegmenterChecks {
         checkSegmentAndWatermarkInvariants()
         checkNothingHappensAfterFinish()
         checkSilenceAfterForcedCutIsDropped()
+        checkNonFiniteSamplesInSilenceAreIgnored()
+        checkNonFiniteSampleDoesNotMoveForcedCut()
+        checkShortRemainderAfterForcedCutSealsOnPause()
+        checkMinimumSpeechBoundary()
     }
 
     /// V1 and V2.
@@ -204,6 +208,62 @@ enum SpeechSegmenterChecks {
         let silence = segmenter.append(square(100, 0))
         expect(silence == SpeechSegmenterUpdate(segments: [], discardUpToSample: 236_800))
         expect(segmenter.finish(endSample: 240_000) == nil)
+    }
+
+    private static func checkNonFiniteSamplesInSilenceAreIgnored() {
+        let clean = square(20, 0) + square(67, 0.1) + square(22, 0) + square(67, 0.1) + square(22, 0)
+        var reference = SpeechSegmenter()
+        let expected = reference.append(clean)
+        expect(expected.segments == [
+            SpeechSegment(range: 6_400..<44_160, reason: .pause),
+            SpeechSegment(range: 49_120..<86_880, reason: .pause),
+        ])
+
+        for value in [Float.nan, .infinity, -.infinity] {
+            var samples = clean
+            // Three frames of leading silence, enough to start speech, then one early in the pause.
+            for frame in [5, 6, 7, 89] { samples[frame * frameSamples + 100] = value }
+            var segmenter = SpeechSegmenter()
+            expect(segmenter.append(samples) == expected)
+            expect(segmenter.noiseFloor.isFinite)
+            expect(segmenter.noiseFloor == reference.noiseFloor)
+        }
+    }
+
+    private static func checkNonFiniteSampleDoesNotMoveForcedCut() {
+        for value in [Float.nan, .infinity, -.infinity] {
+            var samples = speechWithDip()
+            // Inside the search window, ahead of the dip.
+            samples[160_000] = value
+            var segmenter = SpeechSegmenter()
+            expect(segmenter.append(samples).segments == [
+                SpeechSegment(range: 0..<170_800, reason: .forcedCut),
+                SpeechSegment(range: 170_800..<242_400, reason: .pause),
+            ])
+            expect(segmenter.noiseFloor.isFinite)
+        }
+    }
+
+    private static func checkShortRemainderAfterForcedCutSealsOnPause() {
+        var speech = square(410, 0.1)
+        for index in 188_000..<189_600 { speech[index] *= 0.1 }
+        var segmenter = SpeechSegmenter()
+        // About 0.5 s of speech follows the cut, less than the 1 s minimum.
+        expect(segmenter.append(speech + square(22, 0)).segments == [
+            SpeechSegment(range: 0..<188_800, reason: .forcedCut),
+            SpeechSegment(range: 188_800..<199_200, reason: .pause),
+        ])
+    }
+
+    /// 33 frames are 0.99 s and 34 are 1.02 s, either side of the 1 s minimum.
+    private static func checkMinimumSpeechBoundary() {
+        var below = SpeechSegmenter()
+        expect(below.append(square(33, 0.1) + square(22, 0)).segments.isEmpty)
+
+        var above = SpeechSegmenter()
+        expect(above.append(square(34, 0.1) + square(22, 0)).segments == [
+            SpeechSegment(range: 0..<18_720, reason: .pause),
+        ])
     }
 
     private static func speechWithDip() -> [Float] {

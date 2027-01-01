@@ -122,7 +122,8 @@ public struct SpeechSegmenter: Sendable {
         guard !isFinished else {
             return SpeechSegmenterUpdate(segments: sealed, discardUpToSample: discardWatermark)
         }
-        carry.append(contentsOf: samples)
+        // A single NaN or infinity would otherwise spread through the noise floor and cut search.
+        carry.append(contentsOf: samples.lazy.map { $0.isFinite ? $0 : 0 })
         let buffered = carry
         let size = configuration.frameSamples
         var offset = 0
@@ -157,7 +158,8 @@ public struct SpeechSegmenter: Sendable {
         processedEnd = frameEnd
         remember(frame, frameEnd: frameEnd)
 
-        classify(rms: LowEnergyCut.rms(frame), frameStart: frameStart, frameEnd: frameEnd)
+        let rms = LowEnergyCut.rms(frame)
+        classify(rms: rms.isFinite ? rms : 0, frameStart: frameStart, frameEnd: frameEnd)
 
         guard let segment = open else { return }
         let silence = frameEnd - segment.lastSpeechEnd
@@ -226,6 +228,7 @@ public struct SpeechSegmenter: Sendable {
     }
 
     private mutating func updateNoiseFloor(rms: Float, isSpeech: Bool) {
+        guard rms.isFinite else { return }
         if rms < noiseFloor {
             noiseFloor += (rms - noiseFloor) * configuration.noiseFallRate
         } else if !isSpeech {
