@@ -29,6 +29,7 @@ public struct DomainVocabulary: Codable, Equatable, Sendable {
     private struct CompiledReplacementRule: Sendable {
         let expression: NSRegularExpression
         let template: String
+        let wordCount: Int
     }
 
     public static let maximumRecognitionHints = 100
@@ -101,6 +102,31 @@ public struct DomainVocabulary: Codable, Equatable, Sendable {
 
     public func bilingualContextPrompt() -> String {
         bilingualPromptHints.joined(separator: ", ")
+    }
+
+    /// Words in the longest active replacement phrase, or 0 with hints only.
+    /// Each CJK character counts as one word, because those scripts do not use spaces.
+    public var maxReplacementWordCount: Int {
+        compiledRules.reduce(0) { max($0, $1.wordCount) }
+    }
+
+    /// Start of each word, counted the same way for phrases and transcripts.
+    static func replacementWordStarts(in text: String) -> [String.Index] {
+        var starts: [String.Index] = []
+        var isInsideWord = false
+        for index in text.indices {
+            let character = text[index]
+            if character.isWhitespace {
+                isInsideWord = false
+            } else if let scalar = character.unicodeScalars.first, isCJKScriptScalar(scalar) {
+                starts.append(index)
+                isInsideWord = false
+            } else if !isInsideWord {
+                starts.append(index)
+                isInsideWord = true
+            }
+        }
+        return starts
     }
 
     public static func replacementRegexPattern(for phrase: String) -> String? {
@@ -176,7 +202,11 @@ public struct DomainVocabulary: Codable, Equatable, Sendable {
                       let expression = try? NSRegularExpression(pattern: pattern) else {
                     continue
                 }
-                rules.append(CompiledReplacementRule(expression: expression, template: template))
+                rules.append(CompiledReplacementRule(
+                    expression: expression,
+                    template: template,
+                    wordCount: replacementWordStarts(in: candidate.normalized).count
+                ))
             }
         }
         return rules
