@@ -33,11 +33,14 @@ struct SayTypeCoreChecks {
         checkCompactEmojiCatalog()
         checkSpokenCommandFormatter()
         checkBilingualTranscriptPostProcessor()
-        checkQwen3DecodingGuard()
         checkDomainVocabularyPrecompilationOrderingMutationAndPerformance()
         checkAudioInputSelectorPrivateAggregatePredicateAndSinglePassSemantics()
         checkModelInstallStatusCountingFileManager()
-        checkAsyncFileLogWriter()
+        LogWriterChecks.run()
+        BuildMetadataChecks.run()
+        DecodingGuardChecks.run()
+        DecodingStatsChecks.run()
+        DebugCaptureChecks.run()
         print("SayTypeCoreChecks: all checks passed")
     }
 
@@ -739,55 +742,6 @@ struct SayTypeCoreChecks {
         expect(BilingualTranscriptPostProcessor.process("", vocabulary: vocabulary) == "")
     }
 
-    private static func checkQwen3DecodingGuard() {
-        // Duration-scaled maxTokens: conservative floor, linear scaling, ceiling, warmup, and extreme doubles
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 0.5) == 64)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 1.0) == 64)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 6.0) == 128)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 30.0) == 512)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 60.0) == 512)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 1.0, ceiling: 8) == 8)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 5.0, ceiling: 0) == 0)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 5.0, ceiling: -5) == 0)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: -2.0) == 64)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: .nan) == 64)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: .infinity) == 64)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: -.infinity) == 64)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 1e20) == 512)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: .greatestFiniteMagnitude) == 512)
-
-        // Normal speech / unformatted multi-zero numbers (e.g. 1000000000 -> 9 zeros) must NOT trigger
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: []) == nil)
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: [1, 2, 3, 4, 5]) == nil)
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: [10] + Array(repeating: 42, count: 9)) == nil)
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: [1, 2, 100, 200, 100, 200, 100, 200, 100, 200]) == nil)
-
-        // Single-token runaway loop (10 consecutive identical tokens) -> keep prefix + 1 copy
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: [10, 20] + Array(repeating: 42, count: 10)) == 3)
-
-        // Zero-prefix loop (baseStart == 0)
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: Array(repeating: [11, 22], count: 5).flatMap { $0 }) == 2)
-
-        // Multi-token runaway loop (e.g. ", finally" repeated 5x after prefix) -> keep prefix + 1 copy
-        let prefix = [1, 2, 3, 4, 5]
-        let bigramLoop = prefix + Array(repeating: [11, 22], count: 5).flatMap { $0 }
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: bigramLoop) == prefix.count + 2)
-
-        // maxPatternPeriod boundary: period 12 triggers, period 13 does not
-        let period12 = Array(1...12)
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: Array(repeating: period12, count: 5).flatMap { $0 }) == 12)
-        let period13 = Array(1...13)
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: Array(repeating: period13, count: 5).flatMap { $0 }) == nil)
-
-        // Pattern interrupted by a new token at the end must NOT trigger
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: bigramLoop + [999]) == nil)
-
-        // Large caller-supplied repeat thresholds must not overflow or let period>=2 bypass singleTokenMinRepeats
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: bigramLoop, singleTokenMinRepeats: .max, multiTokenMinRepeats: .max) == nil)
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: Array(repeating: 42, count: 10), singleTokenMinRepeats: 12) == nil)
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: [1] + Array(repeating: 0, count: 8), multiTokenMinRepeats: 4) == nil)
-    }
-
     private static func checkDomainVocabularyPrecompilationOrderingMutationAndPerformance() {
         // Longest-first ordering and lexicographical tie-breaking must match previous semantics.
         let ordered = DomainVocabulary(terms: [
@@ -894,79 +848,5 @@ struct SayTypeCoreChecks {
         fm.attributesCallCount = 0
         expect(!Qwen3ModelManifest.isModelInstalled(at: modelDir, fileManager: fm))
         expect(fm.attributesCallCount == 1)
-    }
-
-    private static func checkAsyncFileLogWriter() {
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("saytype-log-\(UUID().uuidString)", isDirectory: true)
-        let logURL = tempDir.appendingPathComponent("SayType.log", isDirectory: false)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        let writer = AsyncFileLogWriter(url: logURL, queueLabel: "com.saytype.checks.applog")
-
-        // Measure non-blocking caller-thread dispatch time for 14 consecutive writes.
-        let dispatchStart = ContinuousClock.now
-        for i in 1...14 {
-            writer.write("entry-\(i)")
-        }
-        let dispatchElapsed = ContinuousClock.now - dispatchStart
-        expect(dispatchElapsed < .milliseconds(50))
-
-        writer.flush()
-        let content = try! String(contentsOf: logURL, encoding: .utf8)
-        let lines = content.split(separator: "\n", omittingEmptySubsequences: true)
-        expect(lines.count == 14)
-
-        let isoFormatter = ISO8601DateFormatter()
-        for (idx, line) in lines.enumerated() {
-            let parts = line.split(separator: " ", maxSplits: 1)
-            expect(parts.count == 2)
-            expect(isoFormatter.date(from: String(parts[0])) != nil)
-            expect(parts[1] == "entry-\(idx + 1)")
-        }
-
-        // Recovery after external deletion of the log file.
-        try! FileManager.default.removeItem(at: logURL)
-        writer.write("after-delete")
-        writer.flush()
-        let recreated = try! String(contentsOf: logURL, encoding: .utf8)
-        expect(recreated.contains("after-delete"))
-
-        // Concurrent callers preserve delivery of all lines after flush().
-        let group = DispatchGroup()
-        let concurrentQueue = DispatchQueue(label: "com.saytype.checks.concurrent", attributes: .concurrent)
-        for i in 0..<20 {
-            group.enter()
-            concurrentQueue.async {
-                writer.write("concurrent-\(i)")
-                group.leave()
-            }
-        }
-        group.wait()
-        writer.flush()
-        let finalContent = try! String(contentsOf: logURL, encoding: .utf8)
-        let finalLines = finalContent.split(separator: "\n", omittingEmptySubsequences: true)
-        expect(finalLines.count == 21)
-
-        // Keep the descriptor open across a rename followed by immediate replacement.
-        writer.write("before-rotation")
-        let deadline = ContinuousClock.now + .seconds(2)
-        while (try? String(contentsOf: logURL, encoding: .utf8).contains("before-rotation")) != true {
-            expect(ContinuousClock.now < deadline)
-            Thread.sleep(forTimeInterval: 0.01)
-        }
-        let rotatedURL = tempDir.appendingPathComponent("SayType.log.1")
-        try! FileManager.default.moveItem(at: logURL, to: rotatedURL)
-        try! Data().write(to: logURL)
-        writer.write("after-rotation")
-        writer.flush()
-        expect(try! String(contentsOf: logURL, encoding: .utf8).contains("after-rotation"))
-        expect(try! !String(contentsOf: rotatedURL, encoding: .utf8).contains("after-rotation"))
-    }
-
-    private static func expect(_ condition: @autoclosure () -> Bool, file: StaticString = #file, line: UInt = #line) {
-        guard condition() else {
-            fputs("Check failed at \(file):\(line)\n", stderr)
-            exit(1)
-        }
     }
 }
