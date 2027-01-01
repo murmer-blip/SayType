@@ -18,6 +18,10 @@ final class WalkthroughController {
     private var window: NSWindow?
     private let model = WalkthroughModel()
 
+    var isWindowVisible: Bool {
+        window?.isVisible == true
+    }
+
     var onRequestPermissions: (() async -> String)? {
         get { model.requestPermissions }
         set { model.requestPermissions = newValue }

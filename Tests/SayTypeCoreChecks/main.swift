@@ -33,7 +33,18 @@ struct SayTypeCoreChecks {
         checkCompactEmojiCatalog()
         checkSpokenCommandFormatter()
         checkBilingualTranscriptPostProcessor()
-        checkQwen3DecodingGuard()
+        checkDomainVocabularyPrecompilationOrderingMutationAndPerformance()
+        checkAudioInputSelectorPrivateAggregatePredicateAndSinglePassSemantics()
+        checkModelInstallStatusCountingFileManager()
+        LogWriterChecks.run()
+        BuildMetadataChecks.run()
+        DecodingGuardChecks.run()
+        DecodingStatsChecks.run()
+        DebugCaptureChecks.run()
+        LiveTypingContractChecks.run()
+        TranscriptAssemblerChecks.run()
+        SpeechSegmenterChecks.run()
+        IncrementalBilingualChecks.run()
         print("SayTypeCoreChecks: all checks passed")
     }
 
@@ -735,59 +746,111 @@ struct SayTypeCoreChecks {
         expect(BilingualTranscriptPostProcessor.process("", vocabulary: vocabulary) == "")
     }
 
-    private static func checkQwen3DecodingGuard() {
-        // Duration-scaled maxTokens: conservative floor, linear scaling, ceiling, warmup, and extreme doubles
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 0.5) == 64)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 1.0) == 64)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 6.0) == 128)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 30.0) == 512)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 60.0) == 512)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 1.0, ceiling: 8) == 8)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 5.0, ceiling: 0) == 0)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 5.0, ceiling: -5) == 0)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: -2.0) == 64)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: .nan) == 64)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: .infinity) == 64)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: -.infinity) == 64)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: 1e20) == 512)
-        expect(Qwen3DecodingGuard.effectiveMaxTokens(forAudioDurationSeconds: .greatestFiniteMagnitude) == 512)
+    private static func checkDomainVocabularyPrecompilationOrderingMutationAndPerformance() {
+        // Longest-first ordering and lexicographical tie-breaking must match previous semantics.
+        let ordered = DomainVocabulary(terms: [
+            .init(text: "Target", replacements: ["alpha", "alpha beta", "alpha beta gamma"]),
+        ])
+        expect(ordered.rewrite("run alpha beta gamma and alpha beta and alpha") == "run Target and Target and Target")
 
-        // Normal speech / unformatted multi-zero numbers (e.g. 1000000000 -> 9 zeros) must NOT trigger
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: []) == nil)
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: [1, 2, 3, 4, 5]) == nil)
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: [10] + Array(repeating: 42, count: 9)) == nil)
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: [1, 2, 100, 200, 100, 200, 100, 200, 100, 200]) == nil)
+        // Codable round-trip fidelity and Equatable semantics (compiled rules excluded from equality/encoding).
+        let encoded = try! JSONEncoder().encode(ordered)
+        let decoded = try! JSONDecoder().decode(DomainVocabulary.self, from: encoded)
+        expect(decoded == ordered)
+        expect(decoded.rewrite("alpha beta gamma") == "Target")
 
-        // Single-token runaway loop (10 consecutive identical tokens) -> keep prefix + 1 copy
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: [10, 20] + Array(repeating: 42, count: 10)) == 3)
+        // Mutating terms via append must rebuild compiled rules through didSet.
+        var mutable = DomainVocabulary(terms: [
+            .init(text: "SayType", replacements: ["say type"]),
+        ])
+        expect(mutable.rewrite("open say type") == "open SayType")
+        expect(mutable.rewrite("use qwen three") == "use qwen three")
+        mutable.terms.append(.init(text: "Qwen3", replacements: ["qwen three"]))
+        expect(mutable.rewrite("open say type with qwen three") == "open SayType with Qwen3")
 
-        // Zero-prefix loop (baseStart == 0)
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: Array(repeating: [11, 22], count: 5).flatMap { $0 }) == 2)
+        // Empty text and empty replacement lists short-circuit cleanly.
+        expect(mutable.rewrite("") == "")
+        let hintsOnly = DomainVocabulary(terms: [.init(text: "HintOnly", hints: ["hint only"])])
+        expect(hintsOnly.rewrite("hint only") == "hint only")
 
-        // Multi-token runaway loop (e.g. ", finally" repeated 5x after prefix) -> keep prefix + 1 copy
-        let prefix = [1, 2, 3, 4, 5]
-        let bigramLoop = prefix + Array(repeating: [11, 22], count: 5).flatMap { $0 }
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: bigramLoop) == prefix.count + 2)
-
-        // maxPatternPeriod boundary: period 12 triggers, period 13 does not
-        let period12 = Array(1...12)
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: Array(repeating: period12, count: 5).flatMap { $0 }) == 12)
-        let period13 = Array(1...13)
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: Array(repeating: period13, count: 5).flatMap { $0 }) == nil)
-
-        // Pattern interrupted by a new token at the end must NOT trigger
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: bigramLoop + [999]) == nil)
-
-        // Large caller-supplied repeat thresholds must not overflow or let period>=2 bypass singleTokenMinRepeats
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: bigramLoop, singleTokenMinRepeats: .max, multiTokenMinRepeats: .max) == nil)
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: Array(repeating: 42, count: 10), singleTokenMinRepeats: 12) == nil)
-        expect(Qwen3DecodingGuard.repetitionLoopTrimCount(in: [1] + Array(repeating: 0, count: 8), multiTokenMinRepeats: 4) == nil)
+        // Repeated rewrites on a 100-phrase vocabulary stay fast (no per-call regex compilation).
+        let largeTerms = (1...100).map { i in
+            DomainVocabulary.Term(text: "Term\(i)", replacements: ["phrase number \(i)"])
+        }
+        let largeVocab = DomainVocabulary(terms: largeTerms)
+        let start = ContinuousClock.now
+        var output = ""
+        for step in 1...200 {
+            let partial = "streaming update \(step) with phrase number 42 and phrase number 99"
+            output = largeVocab.rewrite(partial)
+        }
+        let elapsed = ContinuousClock.now - start
+        expect(output == "streaming update 200 with Term42 and Term99")
+        expect(elapsed < .seconds(2))
     }
 
-    private static func expect(_ condition: @autoclosure () -> Bool, file: StaticString = #file, line: UInt = #line) {
-        guard condition() else {
-            fputs("Check failed at \(file):\(line)\n", stderr)
-            exit(1)
+    private static func checkAudioInputSelectorPrivateAggregatePredicateAndSinglePassSemantics() {
+        expect(AudioInputSelector.isPrivateAggregate(uid: "CADefaultDeviceAggregate-123-0", name: "Built-In"))
+        expect(AudioInputSelector.isPrivateAggregate(uid: "normal-uid", name: "CADefaultDeviceAggregate-456-0"))
+        expect(!AudioInputSelector.isPrivateAggregate(uid: "builtin-uid", name: "MacBook Pro Microphone"))
+
+        let defaultMic = AudioInputCandidate(
+            id: 1, uid: "default-uid", name: "Built-In Mic", inputChannelCount: 1, transport: .builtIn, isDefault: true
+        )
+        let usbMic = AudioInputCandidate(
+            id: 2, uid: "usb-uid", name: "USB Mic", inputChannelCount: 1, transport: .usb, isDefault: false
+        )
+        let outputOnly = AudioInputCandidate(
+            id: 3, uid: "spk-uid", name: "Speakers", inputChannelCount: 0, transport: .builtIn, isDefault: false
+        )
+
+        // Single-pass selection action identifies disconnected preferred UIDs directly.
+        let disconnectedAction = AudioInputSelector.selectionAction(from: [defaultMic, outputOnly], preferredUID: usbMic.uid)
+        expect(disconnectedAction == .useSystemDefault(defaultMic))
+        if case let .useSystemDefault(selected) = disconnectedAction {
+            expect(selected.uid != usbMic.uid)
+        } else {
+            expect(false)
         }
+
+        // Connected preferred UID resolves directly without needing a separate selectableInputs pass.
+        expect(
+            AudioInputSelector.selectionAction(from: [defaultMic, usbMic], preferredUID: usbMic.uid)
+                == .overrideDevice(usbMic, fallbackDefault: defaultMic)
+        )
+    }
+
+    private static func checkModelInstallStatusCountingFileManager() {
+        final class CountingFileManager: FileManager, @unchecked Sendable {
+            var attributesCallCount = 0
+            override func attributesOfItem(atPath path: String) throws -> [FileAttributeKey: Any] {
+                attributesCallCount += 1
+                return try super.attributesOfItem(atPath: path)
+            }
+        }
+
+        let fm = CountingFileManager()
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("saytype-install-cache-\(UUID().uuidString)", isDirectory: true)
+        let modelDir = Qwen3ModelManifest.modelDirectory(in: tempDir, fileManager: fm)
+        try! fm.createDirectory(at: modelDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        for spec in Qwen3ModelManifest.files {
+            let fileURL = modelDir.appendingPathComponent(spec.filename, isDirectory: false)
+            fm.createFile(atPath: fileURL.path, contents: nil)
+            let handle = try! FileHandle(forWritingTo: fileURL)
+            try! handle.truncate(atOffset: UInt64(spec.expectedBytes))
+            try! handle.close()
+        }
+
+        fm.attributesCallCount = 0
+        expect(Qwen3ModelManifest.isModelInstalled(at: modelDir, fileManager: fm))
+        expect(fm.attributesCallCount == Qwen3ModelManifest.files.count)
+
+        // Removing one file is immediately detected on refresh.
+        try! fm.removeItem(at: modelDir.appendingPathComponent("config.json", isDirectory: false))
+        fm.attributesCallCount = 0
+        expect(!Qwen3ModelManifest.isModelInstalled(at: modelDir, fileManager: fm))
+        expect(fm.attributesCallCount == 1)
     }
 }

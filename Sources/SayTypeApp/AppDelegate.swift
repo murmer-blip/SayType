@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var coordinator: DictationCoordinator?
     private var applePrewarmTask: Task<Void, Never>?
     private let walkthroughController = WalkthroughController()
+    private var recordingPill: RecordingPillController?
     private var accessibilityTimer: Timer?
 
     #if SAYTYPE_MLX
@@ -16,11 +17,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var bilingualService: BilingualDictationService?
     private var bilingualLifecycleTask: Task<Void, Never>?
     private var isRemovingBilingualModel = false
+    private var lastWalkthroughBusyState: Bool?
     private var pendingAlert: (title: String, message: String)?
     #endif
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        AppLog.write("app launched")
+        AppLog.write("app launched \(BuildMetadata.current.logDescription)")
         let statusItemController = StatusItemController()
 
         #if SAYTYPE_MLX
@@ -30,15 +32,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.bilingualService = bilingualService
         let coordinator = DictationCoordinator(
             bilingualService: bilingualService,
-            isBilingualModelInstalled: { modelDownloader.isModelInstalled },
+            isBilingualModelInstalled: { modelDownloader.refreshModelInstalled() },
             stateChanged: { [weak self, weak statusItemController] state in
                 statusItemController?.render(state)
-                self?.syncWalkthroughBilingualState(isBusy: state.isBusy)
-                if !state.isBusy {
-                    Task { @MainActor [weak self] in
-                        self?.presentPendingAlertIfNeeded()
-                    }
+                if let self,
+                   self.walkthroughController.isWindowVisible,
+                   self.lastWalkthroughBusyState != state.isBusy {
+                    self.syncWalkthroughBilingualState(isBusy: state.isBusy)
                 }
+                if !state.isBusy { self?.presentPendingAlertIfNeeded() }
             }
         )
         #else
@@ -54,6 +56,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         coordinator.onModeChanged = { [weak self] newMode in
             self?.handleModeChanged(to: newMode)
+        }
+
+        let recordingPill = RecordingPillController()
+        self.recordingPill = recordingPill
+        coordinator.onPillStateChanged = { [weak recordingPill] state in
+            recordingPill?.render(state)
+        }
+        coordinator.onStatusNoticeChanged = { [weak statusItemController] notice in
+            statusItemController?.setStatusNotice(notice)
+        }
+        statusItemController.setDeliveryMode(coordinator.deliveryMode)
+        statusItemController.onSelectDeliveryMode = { [weak coordinator, weak statusItemController] mode in
+            guard let coordinator else { return }
+            coordinator.setDeliveryMode(mode)
+            statusItemController?.setDeliveryMode(coordinator.deliveryMode)
         }
 
         statusItemController.onToggle = { [weak coordinator] in
@@ -82,11 +99,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.cancelBilingualDownload()
         }
         walkthroughController.onRefreshBilingualState = { [weak self] in
-            self?.coordinator?.fallbackToAppleIfBilingualModelMissing()
-            self?.syncWalkthroughBilingualState()
+            guard let self else { return }
+            _ = self.modelDownloader.refreshModelInstalled()
+            self.coordinator?.fallbackToAppleIfBilingualModelMissing()
+            self.syncWalkthroughBilingualState()
         }
         statusItemController.isBilingualModelInstalledProvider = { [weak self] in
-            self?.modelDownloader.isModelInstalled ?? false
+            self?.modelDownloader.refreshModelInstalled() ?? false
         }
         statusItemController.setMode(coordinator.currentMode)
         statusItemController.setBilingualModelInstalled(modelDownloader.isModelInstalled)
@@ -112,7 +131,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.statusItemController?.setDownloadState(downloadState)
             self.statusItemController?.setBilingualModelInstalled(self.modelDownloader.isModelInstalled)
-            self.syncWalkthroughBilingualState()
+            if self.walkthroughController.isWindowVisible {
+                self.syncWalkthroughBilingualState()
+            }
             if case let .failed(message) = downloadState, !self.walkthroughController.isShowingBilingualSetup {
                 self.presentOrDeferError(
                     title: "Couldn’t download Bilingual speech model",
@@ -211,12 +232,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func syncWalkthroughBilingualState(isBusy: Bool? = nil) {
+        let resolvedBusy = isBusy ?? coordinator?.isBusy ?? false
+        lastWalkthroughBusyState = resolvedBusy
         walkthroughController.updateBilingualState(
             WalkthroughController.BilingualState(
                 mode: coordinator?.currentMode ?? .appleFollowKeyboard,
                 isInstalled: modelDownloader.isModelInstalled,
                 downloadState: modelDownloader.state,
-                isBusy: isBusy ?? coordinator?.isBusy ?? false,
+                isBusy: resolvedBusy,
                 isRemoving: isRemovingBilingualModel
             )
         )
@@ -292,17 +315,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func presentOrDeferError(title: String, message: String) {
-        if coordinator?.isBusy == true {
-            pendingAlert = (title: title, message: message)
-            return
-        }
-        statusItemController?.showError(title: title, message: message)
+        pendingAlert = (title: title, message: message)
+        presentPendingAlertIfNeeded()
     }
 
     private func presentPendingAlertIfNeeded() {
-        guard coordinator?.isBusy != true, let alert = pendingAlert else { return }
-        pendingAlert = nil
-        statusItemController?.showError(title: alert.title, message: alert.message)
+        guard pendingAlert != nil, let coordinator, !coordinator.isBusy else { return }
+        // Modal alerts activate SayType. Let the target finish reading the
+        // clipboard first, even though a new recording can already begin.
+        Task { @MainActor [weak self] in
+            guard await coordinator.readyForModalAlert(), let self, let alert = self.pendingAlert else { return }
+            self.pendingAlert = nil
+            self.statusItemController?.showError(title: alert.title, message: alert.message)
+        }
     }
     #endif
 
@@ -342,6 +367,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Retry after cleanup. A nested terminateLater loop can block pending
+        // main-actor key events if Quit is invoked from the main queue.
+        let deferred = coordinator?.deferTerminationIfPasting { sender.terminate(nil) }
+        return deferred == true ? .terminateCancel : .terminateNow
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         cancelApplePrewarm()
         #if SAYTYPE_MLX
@@ -349,6 +381,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         bilingualLifecycleTask = nil
         #endif
         AppLog.write("app terminating")
+        AppLog.flush()
         accessibilityTimer?.invalidate()
     }
 }

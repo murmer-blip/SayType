@@ -21,14 +21,27 @@ enum CoreAudioInputDeviceError: LocalizedError {
 enum CoreAudioInputDevice {
     static func applyPreferredInput(to engine: AVAudioEngine) throws -> AudioInputCandidate {
         let preferredUID = AudioInputPreferences.selectedDeviceUID()
-        let devices = inputDevices()
-        if let preferredUID,
-           !AudioInputSelector.selectableInputs(from: devices).contains(where: { $0.uid == preferredUID }) {
-            AppLog.write("selected audio input unavailable; using system default input")
+        if preferredUID == nil,
+           let defaultID = defaultInputDeviceID(),
+           let defaultCandidate = usableInputCandidate(for: defaultID, isDefault: true) {
+            return defaultCandidate
         }
-        guard let action = AudioInputSelector.selectionAction(
-            from: devices, preferredUID: preferredUID
-        ) else {
+
+        let devices = inputDevices()
+        let action = AudioInputSelector.selectionAction(from: devices, preferredUID: preferredUID)
+        if let preferredUID {
+            let selectedPreferred: Bool
+            switch action {
+            case .useSystemDefault(let selected), .overrideDevice(let selected, _):
+                selectedPreferred = selected.uid == preferredUID
+            case nil:
+                selectedPreferred = false
+            }
+            if !selectedPreferred {
+                AppLog.write("selected audio input unavailable; using system default input")
+            }
+        }
+        guard let action else {
             throw CoreAudioInputDeviceError.noInputDevices
         }
 
@@ -79,17 +92,35 @@ enum CoreAudioInputDevice {
 
     static func inputDevices() -> [AudioInputCandidate] {
         let defaultInputID = defaultInputDeviceID()
-        return deviceIDs().map { deviceID in
-            AudioInputCandidate(
-                id: deviceID,
-                uid: stringProperty(kAudioDevicePropertyDeviceUID, for: deviceID),
-                name: stringProperty(kAudioObjectPropertyName, for: deviceID),
-                manufacturer: stringProperty(kAudioObjectPropertyManufacturer, for: deviceID),
-                inputChannelCount: inputChannelCount(for: deviceID),
-                transport: inputTransport(for: deviceID),
-                isDefault: defaultInputID == deviceID
-            )
+        return deviceIDs().compactMap { deviceID in
+            usableInputCandidate(for: deviceID, isDefault: defaultInputID == deviceID)
         }
+    }
+
+    private static func usableInputCandidate(
+        for deviceID: AudioDeviceID,
+        isDefault: Bool
+    ) -> AudioInputCandidate? {
+        let channels = inputChannelCount(for: deviceID)
+        guard channels > 0 else {
+            return nil
+        }
+
+        let uid = stringProperty(kAudioDevicePropertyDeviceUID, for: deviceID)
+        let name = stringProperty(kAudioObjectPropertyName, for: deviceID)
+        guard !AudioInputSelector.isPrivateAggregate(uid: uid, name: name) else {
+            return nil
+        }
+
+        return AudioInputCandidate(
+            id: deviceID,
+            uid: uid,
+            name: name,
+            manufacturer: stringProperty(kAudioObjectPropertyManufacturer, for: deviceID),
+            inputChannelCount: channels,
+            transport: inputTransport(for: deviceID),
+            isDefault: isDefault
+        )
     }
 
     private static func deviceIDs() -> [AudioDeviceID] {

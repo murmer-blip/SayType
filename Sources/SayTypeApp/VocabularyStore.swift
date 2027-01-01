@@ -64,22 +64,23 @@ enum VocabularyStore {
         var seen = Set(vocabulary.terms.flatMap { [$0.text] + $0.hints }.map {
             $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         })
-        var added = 0
+        var additions: [DomainVocabulary.Term] = []
         for line in text.components(separatedBy: .newlines) {
             let phrase = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if !phrase.isEmpty, seen.insert(phrase.lowercased()).inserted {
-                vocabulary.terms.append(.init(text: phrase))
-                added += 1
+                additions.append(.init(text: phrase))
             }
         }
-        if added > 0 {
+        if !additions.isEmpty {
+            // Each mutation recompiles the replacement rules. Apply the entire batch once.
+            vocabulary.terms.append(contentsOf: additions)
             let count = Set(vocabulary.terms.flatMap { [$0.text] + $0.hints }.map {
                 $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             }.filter { !$0.isEmpty }).count
             guard count <= DomainVocabulary.maximumRecognitionHints else { throw HintError.listFull }
             try write(vocabulary, to: url)
         }
-        return added
+        return additions.count
     }
 
     private static func write(_ vocabulary: DomainVocabulary, to url: URL) throws {

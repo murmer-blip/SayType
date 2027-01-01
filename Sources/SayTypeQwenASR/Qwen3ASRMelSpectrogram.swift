@@ -1,5 +1,6 @@
 import Foundation
 import MLX
+import SayTypeCore
 
 /// Exact Whisper-compatible log-mel spectrogram extractor and audio chunker for Qwen3-ASR.
 public final class Qwen3ASRMelSpectrogram: @unchecked Sendable {
@@ -95,25 +96,12 @@ public final class Qwen3ASRMelSpectrogram: @unchecked Sendable {
             let searchEnd = min(totalSamples, endSample + searchSamples)
             var cutSample = endSample
 
-            if searchEnd - searchStart > windowSamples {
-                var runningSum: Double = 0
-                for i in searchStart..<(searchStart + windowSamples) {
-                    let v = Double(samples[i])
-                    runningSum += v * v
-                }
-                var bestEnergy = runningSum
-                var bestIdx = searchStart + windowSamples / 2
-
-                for i in (searchStart + windowSamples)..<searchEnd {
-                    let entering = Double(samples[i])
-                    let leaving = Double(samples[i - windowSamples])
-                    runningSum += entering * entering - leaving * leaving
-                    if runningSum < bestEnergy {
-                        bestEnergy = runningSum
-                        bestIdx = i - windowSamples + 1 + windowSamples / 2
-                    }
-                }
-                cutSample = bestIdx
+            if searchEnd > searchStart,
+               let offset = LowEnergyCut.centerOffset(
+                   in: samples[searchStart..<searchEnd],
+                   windowSamples: windowSamples
+               ) {
+                cutSample = searchStart + offset
             }
 
             cutSample = max(cutSample, startSample + minChunkSamples)
