@@ -96,6 +96,32 @@ public struct DebugSessionRecord: Codable, Equatable, Sendable {
         }
     }
 
+    /// Counts for a `.continual` dictation. Never contains text.
+    public struct LiveTyping: Codable, Equatable, Sendable {
+        /// Phrases the engine released, including the tail returned by `stop`.
+        public var segments: Int
+        /// Phrases that were sent to the target app.
+        public var deliveredSegments: Int
+        /// Characters recognized but never typed.
+        public var undeliveredCharacters: Int
+        public var windowSwitchPauses: Int
+        public var pasteFailurePauses: Int
+        /// The user's copy ended live typing.
+        public var clipboardTaken: Bool
+
+        public init(
+            segments: Int = 0, deliveredSegments: Int = 0, undeliveredCharacters: Int = 0,
+            windowSwitchPauses: Int = 0, pasteFailurePauses: Int = 0, clipboardTaken: Bool = false
+        ) {
+            self.segments = segments
+            self.deliveredSegments = deliveredSegments
+            self.undeliveredCharacters = undeliveredCharacters
+            self.windowSwitchPauses = windowSwitchPauses
+            self.pasteFailurePauses = pasteFailurePauses
+            self.clipboardTaken = clipboardTaken
+        }
+    }
+
     public static let currentSchemaVersion = 1
 
     public var schemaVersion = DebugSessionRecord.currentSchemaVersion
@@ -110,6 +136,9 @@ public struct DebugSessionRecord: Codable, Equatable, Sendable {
     public var audio: Audio?
     public var decoding: Decoding?
     public var capsLock: Bool
+    /// Absent in records written before live typing existed.
+    public var deliveryMode: DictationDeliveryMode?
+    public var liveTyping: LiveTyping?
     public var stopToPasteMs: Double?
     public var rawTranscript: String?
     public var processedTranscript: String?

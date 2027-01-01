@@ -3,8 +3,10 @@ import SayTypeCore
 enum DecodingStatsChecks {
     static func run() {
         checkTotals()
+        checkAppendingSessions()
         checkStopReasonSeverity()
         checkLogDescription()
+        checkSummaryDescription()
         checkLogSafeLanguage()
     }
 
@@ -35,6 +37,33 @@ enum DecodingStatsChecks {
         chunks.forEach { appended.append($0) }
         expect(appended == stats)
         expect(appended.perChunk == chunks)
+    }
+
+    /// A live session adds one decode at a time; the result must match a single batch decode.
+    private static func checkAppendingSessions() {
+        let first = [
+            chunk(.eos, prompt: 700, generated: 200, max: 512),
+            chunk(.maxTokens, prompt: 300, generated: 349, max: 349),
+        ]
+        let second = [
+            chunk(.repetitionGuard, prompt: 85, generated: 12, max: 64),
+            chunk(.eos, prompt: 90, generated: 7, max: 72),
+        ]
+        var stats = Qwen3DecodingStats()
+        stats.append(contentsOf: Qwen3DecodingStats(perChunk: first))
+        expect(stats == Qwen3DecodingStats(perChunk: first))
+        stats.append(contentsOf: Qwen3DecodingStats(perChunk: second))
+        expect(stats.perChunk == first + second)
+        expect(stats.chunks == 4)
+        expect(stats.promptTokens == 1_175)
+        expect(stats.generatedTokens == 568)
+        expect(stats.maxTokens == 997)
+        expect(stats.stopReason == .maxTokens)
+
+        // A decode that was skipped as silence changes nothing.
+        let before = stats
+        stats.append(contentsOf: Qwen3DecodingStats())
+        expect(stats == before)
     }
 
     private static func checkStopReasonSeverity() {
@@ -71,6 +100,25 @@ enum DecodingStatsChecks {
             multiple.logDescription
                 == "chunks=3 promptTok=1085 genTok=437 maxTok=925 stopReason=max_tokens chunkStops=repetition_guard,max_tokens,eos"
         )
+    }
+
+    /// The summary stays one fixed set of fields, however many chunks there are.
+    private static func checkSummaryDescription() {
+        let empty = Qwen3DecodingStats()
+        expect(empty.summaryDescription == "chunks=0 promptTok=0 genTok=0 maxTok=0 stopReason=none")
+        expect(empty.logDescription == empty.summaryDescription)
+
+        let single = Qwen3DecodingStats(perChunk: [chunk(.eos, prompt: 89, generated: 27, max: 124)])
+        expect(single.summaryDescription == "chunks=1 promptTok=89 genTok=27 maxTok=124 stopReason=eos")
+        expect(single.logDescription == single.summaryDescription)
+
+        let many = Qwen3DecodingStats(perChunk: (0..<500).map { chunk($0 == 250 ? .repetitionGuard : .eos) })
+        expect(
+            many.summaryDescription
+                == "chunks=500 promptTok=500 genTok=500 maxTok=32000 stopReason=repetition_guard"
+        )
+        expect(!many.summaryDescription.contains("chunkStops"))
+        expect(many.logDescription.hasPrefix(many.summaryDescription + " chunkStops=eos,"))
     }
 
     private static func checkLogSafeLanguage() {

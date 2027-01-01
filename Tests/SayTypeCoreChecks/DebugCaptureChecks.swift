@@ -18,6 +18,7 @@ enum DebugCaptureChecks {
         checkRefusedDirectories()
         checkJSONRoundTrip()
         checkOmittedKeys()
+        checkLiveTypingKeys()
         checkBacklogDrop()
         checkLogPrivacy()
     }
@@ -381,6 +382,55 @@ enum DebugCaptureChecks {
                 == ["chunks", "promptTok", "genTok", "maxTok", "perChunk", "processingSeconds"])
             expect((second["audio"] as? [String: Any]).map { Set($0.keys) }
                 == ["sampleRate", "sampleCount", "durationSeconds", "rms", "peak", "clippedSamples"])
+        }
+    }
+
+    /// Both keys are optional, so records from before live typing still decode.
+    private static func checkLiveTypingKeys() {
+        withStore { store, _ in
+            func write(_ record: DebugSessionRecord) -> String {
+                store.submit(DebugSessionCapture(options: sessionsOnly, record: record, samples: []))
+                store.flush()
+                return DebugSessionStore.fileStem(startedAt: record.startedAt, id: record.id) + ".json"
+            }
+
+            var live = makeRecord()
+            live.deliveryMode = .continual
+            live.liveTyping = .init(
+                segments: 7, deliveredSegments: 5, undeliveredCharacters: 42,
+                windowSwitchPauses: 2, pasteFailurePauses: 1, clipboardTaken: true
+            )
+            let liveName = write(live)
+            expect(decodeRecord(store.directory, liveName) == live)
+            let raw = jsonObject(store.directory, liveName)
+            expect(raw["deliveryMode"] as? String == "continual")
+            let counts = raw["liveTyping"] as? [String: Any]
+            expect(counts.map { Set($0.keys) } == [
+                "segments", "deliveredSegments", "undeliveredCharacters",
+                "windowSwitchPauses", "pasteFailurePauses", "clipboardTaken",
+            ])
+            expect(counts?["segments"] as? Int == 7)
+            expect(counts?["deliveredSegments"] as? Int == 5)
+            expect(counts?["undeliveredCharacters"] as? Int == 42)
+            expect(counts?["windowSwitchPauses"] as? Int == 2)
+            expect(counts?["pasteFailurePauses"] as? Int == 1)
+            expect(counts?["clipboardTaken"] as? Bool == true)
+
+            // Pasting at the end names its mode but has no live counts.
+            var batch = makeRecord()
+            batch.deliveryMode = .pasteAtEnd
+            let batchName = write(batch)
+            expect(decodeRecord(store.directory, batchName) == batch)
+            expect(jsonObject(store.directory, batchName)["deliveryMode"] as? String == "pasteAtEnd")
+            expect(!jsonObject(store.directory, batchName).keys.contains("liveTyping"))
+
+            let old = makeRecord()
+            let oldName = write(old)
+            let oldKeys = jsonObject(store.directory, oldName).keys
+            expect(!oldKeys.contains("deliveryMode") && !oldKeys.contains("liveTyping"))
+            let decoded = decodeRecord(store.directory, oldName)
+            expect(decoded.deliveryMode == nil && decoded.liveTyping == nil)
+            expect(decoded == old)
         }
     }
 

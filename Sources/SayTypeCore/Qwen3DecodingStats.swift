@@ -44,6 +44,11 @@ public struct Qwen3DecodingStats: Equatable, Sendable {
         perChunk.append(chunk)
     }
 
+    /// Adds another decode from the same session, in order.
+    public mutating func append(contentsOf other: Qwen3DecodingStats) {
+        perChunk.append(contentsOf: other.perChunk)
+    }
+
     public var chunks: Int { perChunk.count }
     public var promptTokens: Int { perChunk.reduce(0) { $0 + $1.promptTokens } }
     public var generatedTokens: Int { perChunk.reduce(0) { $0 + $1.generatedTokens } }
@@ -53,8 +58,13 @@ public struct Qwen3DecodingStats: Equatable, Sendable {
         perChunk.map(\.stopReason).max { $0.severity < $1.severity }
     }
 
+    /// Fixed length, however many segments a live session decoded.
+    public var summaryDescription: String {
+        "chunks=\(chunks) promptTok=\(promptTokens) genTok=\(generatedTokens) maxTok=\(maxTokens) stopReason=\(stopReason?.rawValue ?? "none")"
+    }
+
     public var logDescription: String {
-        var line = "chunks=\(chunks) promptTok=\(promptTokens) genTok=\(generatedTokens) maxTok=\(maxTokens) stopReason=\(stopReason?.rawValue ?? "none")"
+        var line = summaryDescription
         if chunks > 1 {
             line += " chunkStops=" + perChunk.map(\.stopReason.rawValue).joined(separator: ",")
         }

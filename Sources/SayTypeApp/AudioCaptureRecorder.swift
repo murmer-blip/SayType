@@ -7,6 +7,7 @@ enum AudioCaptureError: LocalizedError {
     case invalidInputFormat
     case converterUnavailable
     case audioRouteLost
+    case transcriptionStalled
 
     var errorDescription: String? {
         switch self {
@@ -16,19 +17,33 @@ enum AudioCaptureError: LocalizedError {
             "Could not prepare the 16 kHz microphone audio converter."
         case .audioRouteLost:
             "Microphone disconnected or changed. Please try dictating again."
+        case .transcriptionStalled:
+            "Bilingual transcription could not keep up. Please try dictating again."
         }
     }
 }
 
+/// Callbacks for a live recording. All run on the tap's serial callback, never on the main actor.
+struct LiveCaptureHandlers: Sendable {
+    /// Called for each 30 ms frame, after its samples became readable.
+    var onFrame: @Sendable (CapturedAudioFrame) -> Void
+    /// Called once if undecoded audio reached the cap and samples were dropped.
+    var onOverflow: @Sendable () -> Void
+}
+
 @MainActor
 final class AudioCaptureRecorder {
-    static let targetSampleRate: Double = 16_000
+    nonisolated static let targetSampleRate: Double = 16_000
     static let maximumSampleCount: Int = 9_600_000 // 10 minutes at 16 kHz
     private static let initialSampleCapacity: Int = 240_000 // 15 seconds at 16 kHz
 
     private let targetFormat: AVAudioFormat
     private var engine: AVAudioEngine?
     private var accumulator: SampleAccumulator?
+    /// Whole-session copy for developer capture, only while live typing discards audio.
+    private var debugAudio: SampleAccumulator?
+    private var liveHandlers: LiveCaptureHandlers?
+    private var onAudioLevel: (@MainActor @Sendable (Float) -> Void)?
     private var activeInputFormat: AVAudioFormat?
     private var configChangeObserver: NSObjectProtocol?
     private var onFailure: ((Error) -> Void)?
@@ -52,37 +67,93 @@ final class AudioCaptureRecorder {
         teardownEngine()
     }
 
-    func start(onFailure: @escaping (Error) -> Void) throws {
+    /// Batch recording: everything is kept until `stop()`.
+    func start(
+        onAudioLevel: @escaping @MainActor @Sendable (Float) -> Void = { _ in },
+        onFailure: @escaping (Error) -> Void
+    ) throws {
+        try begin(
+            accumulator: SampleAccumulator(
+                initialCapacity: Self.initialSampleCapacity,
+                maximumSampleCount: Self.maximumSampleCount
+            ),
+            live: nil,
+            keepsDebugAudio: false,
+            onAudioLevel: onAudioLevel,
+            onFailure: onFailure
+        )
+    }
+
+    /// Live recording into `accumulator`, which the caller reads and discards from.
+    func startLive(
+        into accumulator: SampleAccumulator,
+        handlers: LiveCaptureHandlers,
+        keepsDebugAudio: Bool,
+        onAudioLevel: @escaping @MainActor @Sendable (Float) -> Void,
+        onFailure: @escaping (Error) -> Void
+    ) throws {
+        try begin(
+            accumulator: accumulator,
+            live: handlers,
+            keepsDebugAudio: keepsDebugAudio,
+            onAudioLevel: onAudioLevel,
+            onFailure: onFailure
+        )
+    }
+
+    private func begin(
+        accumulator: SampleAccumulator,
+        live: LiveCaptureHandlers?,
+        keepsDebugAudio: Bool,
+        onAudioLevel: @escaping @MainActor @Sendable (Float) -> Void,
+        onFailure: @escaping (Error) -> Void
+    ) throws {
         cancel()
         self.onFailure = onFailure
-
-        let accumulator = SampleAccumulator(
+        self.onAudioLevel = onAudioLevel
+        liveHandlers = live
+        debugAudio = keepsDebugAudio ? SampleAccumulator(
             initialCapacity: Self.initialSampleCapacity,
             maximumSampleCount: Self.maximumSampleCount
-        )
+        ) : nil
         do {
             try configureAndStartEngine(accumulator: accumulator)
             self.accumulator = accumulator
         } catch {
-            self.onFailure = nil
+            clearSession()
             throw error
         }
     }
 
     func stop() -> [Float] {
         teardownEngine()
-        onFailure = nil
         let samples = accumulator?.takeAllSamples() ?? []
-        accumulator = nil
+        clearSession()
+        return samples
+    }
+
+    /// Stops a live recording. Its samples stay readable in the caller's accumulator.
+    /// Returns the developer-capture audio, which is empty unless `keepsDebugAudio` was set.
+    func stopLive() -> [Float] {
+        teardownEngine()
+        let samples = debugAudio?.takeAllSamples() ?? []
+        clearSession()
         return samples
     }
 
     func cancel() {
         teardownEngine()
-        onFailure = nil
         accumulator?.discard()
-        accumulator = nil
+        clearSession()
         selectedInput = nil
+    }
+
+    private func clearSession() {
+        onFailure = nil
+        onAudioLevel = nil
+        liveHandlers = nil
+        accumulator = nil
+        debugAudio = nil
     }
 
     private func teardownEngine() {
@@ -138,8 +209,13 @@ final class AudioCaptureRecorder {
         installCaptureTap(
             on: engine.inputNode,
             format: inputFormat,
-            converter: converter,
-            accumulator: accumulator
+            sink: CaptureTapSink(
+                converter: converter,
+                accumulator: accumulator,
+                debugAudio: debugAudio,
+                live: liveHandlers,
+                onAudioLevel: onAudioLevel ?? { _ in }
+            )
         )
         tapInstalled = true
 
@@ -191,19 +267,60 @@ final class AudioCaptureRecorder {
     }
 }
 
-private func installCaptureTap(
-    on input: AVAudioInputNode,
-    format: AVAudioFormat,
-    converter: PCMBufferConverter,
-    accumulator: SampleAccumulator
-) {
+private func installCaptureTap(on input: AVAudioInputNode, format: AVAudioFormat, sink: CaptureTapSink) {
     input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+        sink.receive(buffer)
+    }
+}
+
+/// Used only from one tap's serial callback. A reconfigured engine gets a new sink, which
+/// continues at the buffer's current position.
+private final class CaptureTapSink: @unchecked Sendable {
+    private let converter: PCMBufferConverter
+    private let accumulator: SampleAccumulator
+    private let debugAudio: SampleAccumulator?
+    private let live: LiveCaptureHandlers?
+    private let onAudioLevel: @MainActor @Sendable (Float) -> Void
+    private var levelMeter = AudioLevelMeter(sampleRate: AudioCaptureRecorder.targetSampleRate)
+    private var frameMeter: CaptureFrameMeter
+    private var reportedOverflow = false
+
+    init(
+        converter: PCMBufferConverter,
+        accumulator: SampleAccumulator,
+        debugAudio: SampleAccumulator?,
+        live: LiveCaptureHandlers?,
+        onAudioLevel: @escaping @MainActor @Sendable (Float) -> Void
+    ) {
+        self.converter = converter
+        self.accumulator = accumulator
+        self.debugAudio = debugAudio
+        self.live = live
+        self.onAudioLevel = onAudioLevel
+        frameMeter = CaptureFrameMeter(startSample: accumulator.totalSamplesWritten)
+    }
+
+    func receive(_ buffer: AVAudioPCMBuffer) {
         guard let converted = converter.convert(buffer),
               let channelData = converted.floatChannelData else {
             return
         }
         let samples = UnsafeBufferPointer(start: channelData[0], count: Int(converted.frameLength))
-        accumulator.append(samples)
+        if let level = levelMeter.process(samples) {
+            Task { @MainActor [onAudioLevel] in onAudioLevel(level) }
+        }
+        debugAudio?.append(samples)
+
+        guard let live else {
+            accumulator.append(samples)
+            return
+        }
+        let stored = accumulator.appendReportingRange(samples)
+        frameMeter.process(UnsafeBufferPointer(rebasing: samples.prefix(stored.count)), onFrame: live.onFrame)
+        if stored.count < samples.count, !reportedOverflow {
+            reportedOverflow = true
+            live.onOverflow()
+        }
     }
 }
 #endif

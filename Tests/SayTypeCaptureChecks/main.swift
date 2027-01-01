@@ -193,6 +193,7 @@ struct SayTypeCaptureChecks {
         await checkSampleSharing()
         await checkModalAlertGate()
         checkDebugAudioTap()
+        checkStreamingBuffer()
         await checkStopToPasteLatency()
         AppLog.flush()
         print("SayTypeCaptureChecks: all checks passed")
@@ -458,6 +459,48 @@ struct SayTypeCaptureChecks {
             }
             expect(released == nil, "tap leaked")
         }
+    }
+
+    /// Cursor reads, discards and the cap on audio that was not decoded yet.
+    @MainActor
+    static func checkStreamingBuffer() {
+        func write(_ count: Int, from start: Int, to buffer: SampleAccumulator) -> Range<Int64> {
+            (0..<count).map { Float(start + $0) }.withUnsafeBufferPointer(buffer.appendReportingRange)
+        }
+        let small = SampleAccumulator(uncommittedSampleCap: 10)
+        expect(write(8, from: 0, to: small) == 0..<8, "wrong first range")
+        expect(small.readRange(startSample: 2, endSample: 5) == [2, 3, 4], "wrong samples")
+        expect(write(4, from: 8, to: small) == 8..<10, "the cap must shorten the range")
+        expect(write(1, from: 0, to: small).isEmpty, "a full buffer must store nothing")
+        small.discard(upToSample: 6)
+        expect(small.oldestAvailableSample == 6 && small.totalSamplesWritten == 10, "wrong positions")
+        expect(small.readRange(startSample: 0, endSample: 99) == [6, 7, 8, 9], "reads must be clamped")
+        small.discard(upToSample: 3)
+        expect(small.oldestAvailableSample == 6, "discard moved backwards")
+        expect(write(6, from: 10, to: small) == 10..<16, "discarding must free room under the cap")
+        small.discard(upToSample: .max)
+        expect(small.oldestAvailableSample == 16 && small.takeAllSamples().isEmpty, "discard past the end")
+
+        // One hour, 100 ms at a time, keeping the last 12 s.
+        let long = SampleAccumulator(uncommittedSampleCap: 960_000)
+        let chunk = [Float](repeating: 0.1, count: 1_600)
+        var largest = 0
+        for _ in 0..<36_000 {
+            chunk.withUnsafeBufferPointer(long.append)
+            long.discard(upToSample: long.totalSamplesWritten - 192_000)
+            largest = max(largest, long.storedSampleCount)
+        }
+        expect(long.totalSamplesWritten == 57_600_000, "an hour lost samples")
+        expect(largest <= 400_000, "an hour of live typing held \(largest) samples")
+        // Positions must still find the right samples after the storage was compacted.
+        let tail = write(4, from: 1, to: long)
+        expect(tail == 57_600_000..<57_600_004, "compaction moved the next position")
+        expect(
+            long.readRange(startSample: tail.lowerBound - 1, endSample: tail.upperBound) == [0.1, 1, 2, 3, 4],
+            "compaction moved samples"
+        )
+        expect(long.takeAllSamples().count == 192_004, "compaction lost undiscarded samples")
+        print("P9 one hour of live audio: at most \(largest) samples in memory")
     }
 
     /// P7: capture off and on interleaved with a 10-minute recording, the longest the recorder allows.
