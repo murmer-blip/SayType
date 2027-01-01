@@ -16,7 +16,7 @@ enum PasteError: LocalizedError {
         case .eventCreationFailed:
             "Could not create the paste keyboard event."
         case .clipboardUnavailable:
-            "Could not preserve the clipboard. Try dictating again."
+            "Could not preserve the clipboard. Copy plain text and try again."
         case .clipboardChanged:
             "The clipboard changed before SayType could paste. Try dictating again."
         }
@@ -65,16 +65,7 @@ final class PasteService {
         defer { preparingPaste = false }
 
         let originalChangeCount = pasteboard.changeCount
-        // Materialize every representation before clearing the system clipboard.
-        let savedItems = try (pasteboard.pasteboardItems ?? []).map { item in
-            let saved = NSPasteboardItem()
-            for type in item.types {
-                guard let data = item.data(forType: type), saved.setData(data, forType: type) else {
-                    throw PasteError.clipboardUnavailable
-                }
-            }
-            return saved
-        }
+        let restore = try captureClipboard()
         guard pasteboard.changeCount == originalChangeCount else {
             throw PasteError.clipboardChanged
         }
@@ -83,10 +74,7 @@ final class PasteService {
         let didWrite = pasteboard.setString(text, forType: .string)
         func restoreIfUnchanged() {
             guard pasteboard.changeCount == temporaryChangeCount else { return }
-            pasteboard.clearContents()
-            if !savedItems.isEmpty {
-                pasteboard.writeObjects(savedItems)
-            }
+            restore()
         }
 
         do {
@@ -107,6 +95,84 @@ final class PasteService {
             try? await Task.sleep(for: restoreDelay)
             restoreIfUnchanged()
             pendingRestore = nil
+        }
+    }
+
+    // Capture every representation before changing the clipboard. Some Qt apps
+    // advertise legacy formats with underscores that NSPasteboardItem lists
+    // but refuses to read or write. Preserve those boards through Pasteboard
+    // Services so even private, binary representations can be restored intact.
+    private func captureClipboard() throws -> @MainActor () -> Void {
+        let items = pasteboard.pasteboardItems ?? []
+        if items.contains(where: { $0.types.contains { $0.rawValue.contains("_") } }) {
+            return try captureLegacyClipboard(items)
+        }
+        let savedItems = try items.map { item in
+            let saved = NSPasteboardItem()
+            for type in item.types {
+                guard let data = item.data(forType: type), saved.setData(data, forType: type) else {
+                    throw PasteError.clipboardUnavailable
+                }
+            }
+            return saved
+        }
+        return { [pasteboard] in
+            pasteboard.clearContents()
+            if !savedItems.isEmpty {
+                pasteboard.writeObjects(savedItems)
+            }
+        }
+    }
+
+    private func captureLegacyClipboard(_ items: [NSPasteboardItem]) throws -> @MainActor () -> Void {
+        let name = pasteboard.name == .general ? kPasteboardClipboard : pasteboard.name.rawValue
+        var reference: Pasteboard?
+        guard PasteboardCreate(name as CFString, &reference) == noErr, let reference else {
+            throw PasteError.clipboardUnavailable
+        }
+        PasteboardSynchronize(reference)
+        var count: Int = 0
+        guard PasteboardGetItemCount(reference, &count) == noErr, count == items.count else {
+            throw PasteError.clipboardChanged
+        }
+
+        struct Flavor {
+            let type: CFString
+            let data: CFData
+            let flags: PasteboardFlavorFlags
+        }
+        var snapshot: [[Flavor]] = []
+        for (index, item) in items.enumerated() {
+            var id: PasteboardItemID?
+            guard PasteboardGetItemIdentifier(reference, index + 1, &id) == noErr,
+                  let id, !item.types.isEmpty else { throw PasteError.clipboardUnavailable }
+            let flavors = try item.types.map { type in
+                let key = type.rawValue as CFString
+                var data: CFData?
+                var flags: PasteboardFlavorFlags = []
+                guard PasteboardCopyItemFlavorData(reference, id, key, &data) == noErr, let data,
+                      PasteboardGetItemFlavorFlags(reference, id, key, &flags) == noErr else {
+                    throw PasteError.clipboardUnavailable
+                }
+                // The system owns the translation and promise flags.
+                let writable = flags.intersection([.senderOnly, .senderTranslated, .notSaved, .requestOnly])
+                return Flavor(type: key, data: data, flags: writable)
+            }
+            snapshot.append(flavors)
+        }
+        return {
+            PasteboardSynchronize(reference)
+            guard PasteboardClear(reference) == noErr else { return }
+            for (index, flavors) in snapshot.enumerated() {
+                // Item IDs are opaque nonzero identifiers, never dereferenced.
+                let id = PasteboardItemID(bitPattern: index + 1)!
+                for flavor in flavors {
+                    let result = PasteboardPutItemFlavor(reference, id, flavor.type, flavor.data, flavor.flags)
+                    if result != noErr {
+                        NSLog("SayType could not restore a clipboard format (status %d)", result)
+                    }
+                }
+            }
         }
     }
 

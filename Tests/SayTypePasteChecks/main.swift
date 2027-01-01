@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Foundation
 
 @main
@@ -32,8 +33,63 @@ struct SayTypePasteChecks {
             )
         }
 
+        // Qt can publish clipboard formats with underscores. AppKit lists these
+        // formats but rejects them through NSPasteboardItem's typed getters.
+        func checkLegacyFormats() async throws {
+            var reference: Pasteboard?
+            guard PasteboardCreate(board.name.rawValue as CFString, &reference) == noErr,
+                  let reference else { throw CheckError.failed("Create private pasteboard") }
+            let plain = NSPasteboard.PasteboardType.string.rawValue
+            let rich = "com.trolltech.anymime.WeChat_RichEdit_Format"
+            let payload = Data([0, 1, 255, 0, 42])
+            let first = PasteboardItemID(bitPattern: 11)!
+            let second = PasteboardItemID(bitPattern: 22)!
+            func populate() throws {
+                try expect(PasteboardClear(reference) == noErr, "Clear private pasteboard")
+                for (id, name, data) in [(first, plain, Data("Original".utf8)), (first, rich, payload),
+                                         (second, plain, Data("Second".utf8))] {
+                    let status = PasteboardPutItemFlavor(reference, id, name as CFString, data as CFData, [])
+                    try expect(status == noErr, "Publish original clipboard data")
+                }
+            }
+            func verifyOriginal() throws {
+                PasteboardSynchronize(reference)
+                let items = board.pasteboardItems ?? []
+                try expect(items.count == 2, "Preserve both clipboard items")
+                try expect(items[0].string(forType: .string) == "Original", "Preserve plain text")
+                try expect(items[1].string(forType: .string) == "Second", "Preserve item order")
+                var id: PasteboardItemID?
+                guard PasteboardGetItemIdentifier(reference, 1, &id) == noErr, let id else {
+                    throw CheckError.failed("Read restored item")
+                }
+                var restored: CFData?
+                let status = PasteboardCopyItemFlavorData(reference, id, rich as CFString, &restored)
+                try expect(status == noErr && restored as Data? == payload, "Preserve opaque rich-text bytes")
+            }
+
+            try populate()
+            let svc = service { [self] in
+                try expect(board.string(forType: .string) == "你好", "Paste despite legacy format")
+            }
+            try await svc.copyAndPaste("你好")
+            await svc.awaitPendingRestore()
+            try verifyOriginal()
+
+            do {
+                try await service { throw CheckError.simulatedPasteFailure }.copyAndPaste("Failed")
+                throw CheckError.failed("Expected failure with legacy format")
+            } catch CheckError.simulatedPasteFailure {}
+            try verifyOriginal()
+
+            let replacement = service { [self] in seed("New copy") }
+            try await replacement.copyAndPaste("Dictation")
+            await replacement.awaitPendingRestore()
+            try expect(board.string(forType: .string) == "New copy", "Never replace a newer copy")
+        }
+
         func run() async throws {
             defer { board.releaseGlobally() }
+            try await checkLegacyFormats()
 
             seed("Previously copied text")
             let svc1 = service { [self] in
@@ -208,7 +264,7 @@ struct SayTypePasteChecks {
             let events = try await chord.value
             try expect(events == [55, 9, -9, -55], "Cancellation must release V and Command")
 
-            print("SayTypePasteChecks: 15 checks passed")
+            print("SayTypePasteChecks: 18 checks passed")
         }
     }
 
