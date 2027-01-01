@@ -103,6 +103,8 @@ detect_sign_identity() {
 }
 
 cd "$ROOT"
+# Read before building so the stamp describes the sources that are about to be compiled.
+BUILD_METADATA="$("$ROOT/scripts/build-metadata.sh" "$ROOT")"
 mkdir -p "$MACOS"
 rm -rf "$CONTENTS/_CodeSignature"
 # Remove obsolete and previous resource bundles when upgrading an existing install.
@@ -187,6 +189,12 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+
+if [[ -n "$BUILD_METADATA" ]]; then
+  read -r GIT_SHA GIT_DIRTY <<<"$BUILD_METADATA"
+  plutil -insert SayTypeGitSHA -string "$GIT_SHA" "$CONTENTS/Info.plist"
+  plutil -insert SayTypeGitDirty -bool "$GIT_DIRTY" "$CONTENTS/Info.plist"
+fi
 
 SIGN_IDENTITY="$(detect_sign_identity)"
 if [[ "$SIGN_IDENTITY" == "-" ]]; then

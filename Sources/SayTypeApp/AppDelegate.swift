@@ -21,7 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     #endif
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        AppLog.write("app launched")
+        AppLog.write("app launched \(BuildMetadata.current.logDescription)")
         let statusItemController = StatusItemController()
 
         #if SAYTYPE_MLX
