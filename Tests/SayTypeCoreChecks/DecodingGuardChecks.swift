@@ -178,6 +178,42 @@ enum DecodingGuardChecks {
         expect(fullStop?.exact == "Okay. Go to the shop")
         expect(fullStop?.trimmed == "Okay. Go to the shop.")
 
+        // The sentence before the loop shares several closing tokens with the looped sentence.
+        let sharedEnding = keptText(words(["We", " like", " the", " shop", "."], [" I", " went", " to", " the", " shop", "."]))
+        expect(sharedEnding?.exact == "We like the shop. I went to")
+        expect(sharedEnding?.trimmed == "We like the shop. I went to the shop.")
+        let chineseSharedEnding = keptText(words(["我", "喜欢", "你", "。"], ["他", "也", "喜欢", "你", "。"]))
+        expect(chineseSharedEnding?.exact == "我喜欢你。他也")
+        expect(chineseSharedEnding?.trimmed == "我喜欢你。他也喜欢你。")
+
+        // The shortest multi-token loop can only lose a single closing token.
+        let shortestLoop = keptText(words(["Okay", "."], [" Go", "."]))
+        expect(shortestLoop?.exact == "Okay. Go")
+        expect(shortestLoop?.trimmed == "Okay. Go.")
+
+        // A kept copy that already ends a sentence gains no second mark.
+        let alreadyEnded = keptText(words(["Okay", "."], [" Go", " now", "?", "."]))
+        expect(alreadyEnded?.exact == "Okay. Go now?")
+        expect(alreadyEnded?.trimmed == "Okay. Go now?")
+
+        // Loops without closing punctuation must not be extended into the second copy.
+        let unpunctuated = keptText(words(["Okay", "."], [" Go", " to", " the", " shop"]))
+        expect(unpunctuated?.exact == "Okay. Go to the shop")
+        expect(unpunctuated?.trimmed == unpunctuated?.exact)
+        let punctuatedInside = keptText(words(["Okay", "."], [" Wait", ".", " Go", " now"]))
+        expect(punctuatedInside?.exact == "Okay. Wait. Go now")
+        expect(punctuatedInside?.trimmed == punctuatedInside?.exact)
+
+        // A loop that opens the transcript has no earlier sentence to share an ending with.
+        let opensTranscript = keptText(words(["<asr_text>"], ["是的", "。", "我", "知道", "，"]))
+        expect(opensTranscript?.exact == "<asr_text>是的。我知道，")
+        expect(opensTranscript?.trimmed == opensTranscript?.exact)
+
+        // Dropping a stray first word must not then extend the copy to the next sentence end.
+        let strayUnpunctuated = keptText(words(["I", " wait", ".", " Go", " now"], [" I", " wait", ".", " Go", " now"]))
+        expect(strayUnpunctuated?.exact == "I wait. Go now I")
+        expect(strayUnpunctuated?.trimmed == "I wait. Go now")
+
         // The first word splits into different tokens than later copies, in either direction.
         let splitFirst = keptText(words(["K", "ubernetes", " is", " great", "."], [" Kubernetes", " is", " great", "."]))
         expect(splitFirst?.exact == "Kubernetes is great. Kubernetes")
@@ -210,6 +246,11 @@ enum DecodingGuardChecks {
         expect(Qwen3DecodingGuard.trimmedTokenCount(
             for: Qwen3RepetitionLoop(start: 2, period: 1), in: [8, 9] + repeated([1], 10), decode: neverDecode
         ) == 3)
+
+        // Nothing follows the kept copy, so there is no ending to restore.
+        expect(Qwen3DecodingGuard.trimmedTokenCount(
+            for: Qwen3RepetitionLoop(start: 1, period: 3), in: [1, 2, 3, 4]
+        ) { decode($0, [1: "Okay", 2: ".", 3: " Go", 4: " now"]) } == 4)
     }
 
     // MARK: - False positives

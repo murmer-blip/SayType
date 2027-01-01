@@ -113,8 +113,10 @@ public enum Qwen3DecodingGuard {
     ///
     /// Token-exact loops rarely start on the sentence boundary. The first word of a transcript has
     /// no leading space ("I") while later copies do (" I"), so the kept copy would end in a stray
-    /// " I". Conversely, if the text before the loop ends in the same "." as the loop itself, the
-    /// kept copy would lose its final ".". Runs once after detection, never per decode step.
+    /// " I". Conversely, if the sentence before the loop shares its ending with the looped sentence,
+    /// whether only "." or several tokens such as " the shop.", detection starts the loop at that
+    /// earlier ending and the kept copy would lose its own. The same tokens follow the cut, so the
+    /// copy is extended through the next sentence end. Runs once after detection, never per decode step.
     public static func trimmedTokenCount(
         for loop: Qwen3RepetitionLoop,
         in tokenIds: [Int],
@@ -139,6 +141,12 @@ public enum Qwen3DecodingGuard {
             let text = decode([tokenIds[index]])
             return !text.isEmpty && text.allSatisfy { ".?!。？！".contains($0) }
         }
-        return keep < tokenIds.count && isSentenceEnd(keep) && !isSentenceEnd(keep - 1) ? keep + 1 : keep
+        // If the loop opens the transcript or follows a finished sentence, no earlier text lent it an
+        // ending, and the next sentence end would belong to the second copy.
+        guard !head.hasSuffix("<asr_text>"), !isSentenceEnd(keep - 1), !isSentenceEnd(loop.start - 1) else {
+            return keep
+        }
+        let searchEnd = min(tokenIds.count, keep + min(maxLoopTailOverlap, loop.period - 1))
+        return (keep..<searchEnd).first(where: isSentenceEnd).map { $0 + 1 } ?? keep
     }
 }
