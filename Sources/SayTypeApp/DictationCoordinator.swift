@@ -107,6 +107,18 @@ final class DictationCoordinator {
         }
     }
 
+    /// Waits for clipboard restoration, then reports whether a modal alert is safe to show.
+    /// After `false`, the state change that ends the current work is the time to ask again.
+    func readyForModalAlert() async -> Bool {
+        await pasteService.awaitPendingRestore()
+        // `setFailure` can end the busy state while a paste is still in progress.
+        return !isBusy && !pasteService.isPasteActive
+    }
+
+    func deferTerminationIfPasting(_ reply: @escaping @MainActor () -> Void) -> Bool {
+        pasteService.deferTerminationIfNeeded(reply)
+    }
+
     func toggleFromHotKey() {
         AppLog.write("hotkey delivered")
         performToggle(fromHotKey: true)

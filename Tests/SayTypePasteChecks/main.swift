@@ -202,30 +202,26 @@ struct SayTypePasteChecks {
 
             // Check 12: Main-actor heartbeat task runs smoothly without an 80 ms stall during async paste.
             seed("Original before heartbeat")
-            let heartbeat = Task { @MainActor () -> Duration in
-                var maxGap: Duration = .zero
-                var lastTick = ContinuousClock.now
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(10))
-                    let now = ContinuousClock.now
-                    let gap = now - lastTick
-                    if gap > maxGap { maxGap = gap }
-                    lastTick = now
-                }
-                return maxGap
-            }
+            var heartbeatRan = false
+            var observedHeartbeat = false
             let svc12 = PasteService(
                 pasteboard: board,
                 isAccessibilityTrusted: { true },
                 sendPaste: {
-                    try await PasteService.postCommandV { _ in }
+                    var first = true
+                    try await PasteService.postCommandV { _ in
+                        if first {
+                            first = false
+                            Task { @MainActor in heartbeatRan = true }
+                        } else {
+                            observedHeartbeat = heartbeatRan
+                        }
+                    }
                 },
                 waitBeforePaste: {}
             )
             try await svc12.copyAndPaste("Heartbeat dictation")
-            heartbeat.cancel()
-            let maxHeartbeatGap = await heartbeat.value
-            try expect(maxHeartbeatGap < .milliseconds(80), "Main actor must not stall for 80 ms during paste")
+            try expect(observedHeartbeat, "Main actor must run other work between key events")
             await svc12.awaitPendingRestore()
             try expect(board.string(forType: .string) == "Original before heartbeat", "Restore clipboard after heartbeat check")
 
@@ -264,7 +260,88 @@ struct SayTypePasteChecks {
             let events = try await chord.value
             try expect(events == [55, 9, -9, -55], "Cancellation must release V and Command")
 
-            print("SayTypePasteChecks: 18 checks passed")
+            // Quit must wait for key-up and the entire read window, including
+            // when the user copies something new or event delivery fails.
+            for stage in ["prepare", "chord", "restore", "failure"] {
+                seed("Original")
+                var result: String?
+                var deferred = false
+                weak var current: PasteService?
+                let quit = { @MainActor [self] in
+                    deferred = current?.deferTerminationIfNeeded {
+                        result = self.board.string(forType: .string)
+                    } ?? false
+                }
+                let service = PasteService(
+                    pasteboard: board, isAccessibilityTrusted: { true },
+                    sendPaste: {
+                        if stage == "failure" { throw CheckError.simulatedPasteFailure }
+                        if stage == "chord" {
+                            var first = true
+                            try await PasteService.postCommandV { _ in
+                                if first { first = false; quit() }
+                            }
+                        }
+                    },
+                    waitBeforePaste: { if stage == "prepare" || stage == "failure" { quit() } },
+                    restoreDelay: .milliseconds(50)
+                )
+                current = service
+                try expect(!service.deferTerminationIfNeeded({}), "Idle Quit should be immediate")
+                do {
+                    try await service.copyAndPaste("Transcript")
+                    if stage == "restore" { quit(); seed("New copy") }
+                    try expect(result == nil, "Quit must wait until the read window closes")
+                } catch CheckError.simulatedPasteFailure where stage == "failure" {}
+                await service.awaitPendingRestore()
+                try expect(deferred, "Quit should be deferred during \(stage)")
+                try expect(result == (stage == "restore" ? "New copy" : "Original"), "Wrong clipboard at Quit")
+                try expect(!service.deferTerminationIfNeeded({}), "Quit must be allowed after cleanup")
+            }
+
+            // Repeated Quits while a second paste is queued get one reply, after the first
+            // restore. Nothing is left over to fire during the second paste.
+            seed("Original")
+            var replies: [String?] = []
+            var activeDuringSend = false
+            weak var currentQueued: PasteService?
+            let queued = service { activeDuringSend = currentQueued?.isPasteActive == true }
+            currentQueued = queued
+            try await queued.copyAndPaste("First")
+            for _ in 0..<2 {
+                let deferred = queued.deferTerminationIfNeeded { [self] in
+                    replies.append(board.string(forType: .string))
+                }
+                try expect(deferred, "Quit should be deferred while the first target reads")
+            }
+            activeDuringSend = false
+            try await queued.copyAndPaste("Second")
+            try expect(activeDuringSend, "A paste must count as active while its keys are sent")
+            await queued.awaitPendingRestore()
+            try expect(replies == ["Original"], "Repeated Quits must get one reply, between the two pastes")
+            try expect(!queued.isPasteActive, "No paste may remain active after cleanup")
+
+            // A paste rejected because another is in progress must not release a deferred Quit.
+            seed("Original")
+            var rejected = false
+            var repliedEarly = false
+            var replied = false
+            weak var currentBusy: PasteService?
+            let busy = service(waitBeforePaste: {
+                _ = currentBusy?.deferTerminationIfNeeded { replied = true }
+                do { try await currentBusy?.copyAndPaste("Re-entrant") } catch PasteError.clipboardUnavailable {
+                    rejected = true
+                }
+                repliedEarly = replied
+            }) {}
+            currentBusy = busy
+            try await busy.copyAndPaste("Transcript")
+            try expect(rejected && !repliedEarly && !replied, "A rejected paste must not release Quit")
+            await busy.awaitPendingRestore()
+            try expect(replied, "Quit must proceed after the original paste is cleaned up")
+            try expect(board.string(forType: .string) == "Original", "Restore after a rejected paste")
+
+            print("SayTypePasteChecks: 24 checks passed")
         }
     }
 

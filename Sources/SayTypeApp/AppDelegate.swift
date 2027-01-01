@@ -39,11 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                    self.lastWalkthroughBusyState != state.isBusy {
                     self.syncWalkthroughBilingualState(isBusy: state.isBusy)
                 }
-                if !state.isBusy {
-                    Task { @MainActor [weak self] in
-                        self?.presentPendingAlertIfNeeded()
-                    }
-                }
+                if !state.isBusy { self?.presentPendingAlertIfNeeded() }
             }
         )
         #else
@@ -303,17 +299,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func presentOrDeferError(title: String, message: String) {
-        if coordinator?.isBusy == true {
-            pendingAlert = (title: title, message: message)
-            return
-        }
-        statusItemController?.showError(title: title, message: message)
+        pendingAlert = (title: title, message: message)
+        presentPendingAlertIfNeeded()
     }
 
     private func presentPendingAlertIfNeeded() {
-        guard coordinator?.isBusy != true, let alert = pendingAlert else { return }
-        pendingAlert = nil
-        statusItemController?.showError(title: alert.title, message: alert.message)
+        guard pendingAlert != nil, let coordinator, !coordinator.isBusy else { return }
+        // Modal alerts activate SayType. Let the target finish reading the
+        // clipboard first, even though a new recording can already begin.
+        Task { @MainActor [weak self] in
+            guard await coordinator.readyForModalAlert(), let self, let alert = self.pendingAlert else { return }
+            self.pendingAlert = nil
+            self.statusItemController?.showError(title: alert.title, message: alert.message)
+        }
     }
     #endif
 
@@ -351,6 +349,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy")!)
             return "\(description) Allow it in Privacy & Security, then try again."
         }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Retry after cleanup. A nested terminateLater loop can block pending
+        // main-actor key events if Quit is invoked from the main queue.
+        let deferred = coordinator?.deferTerminationIfPasting { sender.terminate(nil) }
+        return deferred == true ? .terminateCancel : .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {

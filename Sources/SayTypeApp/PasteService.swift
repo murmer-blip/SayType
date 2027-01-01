@@ -28,6 +28,7 @@ final class PasteService {
     private let pasteboard: NSPasteboard
     private var pendingRestore: Task<Void, Never>?
     private var preparingPaste = false
+    private var terminationReply: (@MainActor () -> Void)?
     private let isAccessibilityTrusted: () -> Bool
     private let sendPaste: @MainActor () async throws -> Void
     private let waitBeforePaste: () async throws -> Void
@@ -62,7 +63,10 @@ final class PasteService {
         try Task.checkCancellation()
         guard !preparingPaste else { throw PasteError.clipboardUnavailable }
         preparingPaste = true
-        defer { preparingPaste = false }
+        defer {
+            preparingPaste = false
+            finishTerminationIfNeeded()
+        }
 
         let originalChangeCount = pasteboard.changeCount
         let restore = try captureClipboard()
@@ -95,6 +99,7 @@ final class PasteService {
             try? await Task.sleep(for: restoreDelay)
             restoreIfUnchanged()
             pendingRestore = nil
+            finishTerminationIfNeeded()
         }
     }
 
@@ -174,6 +179,24 @@ final class PasteService {
                 }
             }
         }
+    }
+
+    /// True from replacing the clipboard until it has been restored.
+    var isPasteActive: Bool { preparingPaste || pendingRestore != nil }
+
+    // A normal Quit can arrive between synthetic key events or while the
+    // target still needs the clipboard. Reply once both steps are complete.
+    func deferTerminationIfNeeded(_ reply: @escaping @MainActor () -> Void) -> Bool {
+        guard isPasteActive else { return false }
+        terminationReply = reply
+        return true
+    }
+
+    private func finishTerminationIfNeeded() {
+        guard !isPasteActive else { return }
+        let reply = terminationReply
+        terminationReply = nil
+        reply?()
     }
 
     func awaitPendingRestore() async {

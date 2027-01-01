@@ -171,7 +171,8 @@ public actor Qwen3ASRRuntime {
                 tokenizer: loaded.tokenizer,
                 context: "",
                 language: nil,
-                maxTokens: 8
+                maxTokens: 8,
+                promptCache: loaded.promptCache
             )
             Memory.clearCache()
         }

@@ -191,6 +191,7 @@ struct SayTypeCaptureChecks {
         try await checkSwitchCombinations()
         try await checkOutcomes()
         await checkSampleSharing()
+        await checkModalAlertGate()
         checkDebugAudioTap()
         await checkStopToPasteLatency()
         AppLog.flush()
@@ -349,6 +350,84 @@ struct SayTypeCaptureChecks {
         let recorded = h.engine.samples.withUnsafeBufferPointer(\.baseAddress)
         let submitted = trace?.makeCapture(outcome: .pasted).samples.withUnsafeBufferPointer(\.baseAddress)
         expect(recorded != nil && submitted == recorded, "captured samples were copied")
+    }
+
+    /// A modal alert blocks the main queue, so it must never open during a paste or its clipboard restore.
+    @MainActor
+    static func checkModalAlertGate() async {
+        let board = NSPasteboard.withUniqueName()
+        let suite = FileManager.default.temporaryDirectory
+            .appendingPathComponent("saytype-alert-\(UUID().uuidString)").path
+        let defaults = UserDefaults(suiteName: suite)!
+        cleanup = {
+            board.releaseGlobally()
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(atPath: suite + ".plist")
+        }
+        defer { cleanup(); cleanup = {} }
+        DictationModePreferences.set(.bilingual, in: defaults)
+        board.clearContents()
+        board.setString("Original", forType: .string)
+
+        var state = SayTypeState.idle
+        var readyDuringPaste: Bool?
+        weak var current: DictationCoordinator?
+        let coordinator = DictationCoordinator(
+            bilingualService: FakeEngine(sampleCount: 16),
+            isBilingualModelInstalled: { true },
+            defaults: defaults,
+            pasteService: PasteService(
+                pasteboard: board,
+                isAccessibilityTrusted: { true },
+                sendPaste: {
+                    // A failed hotkey registration retry can publish a failure at any moment.
+                    current?.setFailure("Hotkey unavailable")
+                    readyDuringPaste = await current?.readyForModalAlert()
+                },
+                waitBeforePaste: {},
+                restoreDelay: .milliseconds(100)
+            ),
+            requestMicrophoneAccess: {},
+            stateChanged: { state = $0 }
+        )
+        current = coordinator
+        func wait(_ done: () -> Bool) async {
+            let deadline = ContinuousClock.now + .seconds(10)
+            while !done() {
+                expect(ContinuousClock.now < deadline, "timed out waiting for the alert check")
+                await Task.yield()
+            }
+        }
+        func startRecording() async {
+            coordinator.toggle()
+            await wait { if case .recording = state { true } else { false } }
+        }
+        func stopRecording() async {
+            coordinator.toggle()
+            await wait { if case .finished = state { true } else { false } }
+        }
+
+        expect(await coordinator.readyForModalAlert(), "an idle app must show alerts immediately")
+        await startRecording()
+        expect(await !coordinator.readyForModalAlert(), "an alert may interrupt a recording")
+        await stopRecording()
+        expect(readyDuringPaste == false, "an alert may interrupt the paste keystrokes")
+        expect(board.string(forType: .string) != "Original", "the clipboard was restored too early")
+        expect(await coordinator.readyForModalAlert(), "an alert was lost after the paste")
+        expect(board.string(forType: .string) == "Original", "an alert may open before the clipboard is restored")
+
+        // A dictation that starts while an alert waits for the clipboard keeps the alert deferred.
+        await startRecording()
+        await stopRecording()
+        var ready: Bool?
+        let waiting = Task { @MainActor in ready = await coordinator.readyForModalAlert() }
+        await startRecording()
+        expect(ready == nil, "the alert did not wait for the clipboard")
+        await waiting.value
+        expect(ready == false, "an alert may interrupt a new recording")
+        await stopRecording()
+        expect(await coordinator.readyForModalAlert(), "the alert stayed blocked after the last paste")
+        print("Modal alerts wait for recording, paste and clipboard restore")
     }
 
     /// Apple mode's extra tap: resamples to 16 kHz mono, hands its samples over once, and is released.

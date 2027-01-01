@@ -29,6 +29,14 @@ swiftc -swift-version 6 -parse-as-library \
   -o "$PASTE_CHECK_DIR/SayTypeSetupChecks"
 "$PASTE_CHECK_DIR/SayTypeSetupChecks"
 
+swiftc -swift-version 6 -parse-as-library -D SAYTYPE_MLX \
+  -I "$PASTE_CHECK_DIR" -L "$PASTE_CHECK_DIR" -lSayTypeCore \
+  Sources/SayTypeApp/Qwen3ModelDownloader.swift \
+  Sources/SayTypeApp/AppLog.swift \
+  Tests/SayTypeDownloadChecks/main.swift \
+  -o "$PASTE_CHECK_DIR/SayTypeDownloadChecks"
+"$PASTE_CHECK_DIR/SayTypeDownloadChecks"
+
 # Budgets are only meaningful in optimized builds.
 OPT_DIR="$PASTE_CHECK_DIR/optimized"
 TARGET="$(uname -m)-apple-macosx26.0"
