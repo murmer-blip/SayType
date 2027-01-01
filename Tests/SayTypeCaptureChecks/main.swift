@@ -194,6 +194,8 @@ struct SayTypeCaptureChecks {
         await checkModalAlertGate()
         checkDebugAudioTap()
         checkStreamingBuffer()
+        await checkLiveTypingSession()
+        try await checkSegmentPipeline()
         await checkStopToPasteLatency()
         AppLog.flush()
         print("SayTypeCaptureChecks: all checks passed")
@@ -501,6 +503,300 @@ struct SayTypeCaptureChecks {
         )
         expect(long.takeAllSamples().count == 192_004, "compaction lost undiscarded samples")
         print("P9 one hour of live audio: at most \(largest) samples in memory")
+    }
+
+    /// Order, focus, Quit and close, without a coordinator or an engine.
+    @MainActor
+    static func checkLiveTypingSession() async {
+        let board = NSPasteboard.withUniqueName()
+        cleanup = { board.releaseGlobally() }
+        defer { cleanup(); cleanup = {} }
+        let workspace = NotificationCenter()
+        var frontmost: pid_t = 100
+        var pasted: [String] = []
+        var pauses: [LiveTypingPauseReason?] = []
+        var isTrusted = true
+        var prompts = 0
+
+        func seed() {
+            board.clearContents()
+            board.setString("user clipboard", forType: .string)
+            frontmost = 100
+            pasted = []
+            pauses = []
+        }
+        func makeSession(capsLock: Bool = false) -> LiveTypingSession {
+            LiveTypingSession(
+                target: TypingTarget(processID: 100, frontmostProcessID: { frontmost }),
+                capsLock: capsLock,
+                notificationCenter: workspace,
+                makeEmitter: { isTargetActive, awaitPriorRestore in
+                    StreamingTextEmitter(
+                        pasteboard: board,
+                        timing: StreamingPasteTiming(
+                            settleDelay: .zero, interKeyDelay: .zero, minimumChunkSpacing: .zero,
+                            restoreDelay: .milliseconds(50)
+                        ),
+                        isAccessibilityTrusted: { isTrusted },
+                        isTargetActive: isTargetActive,
+                        awaitPriorRestore: awaitPriorRestore,
+                        sendPaste: { pasted.append(board.string(forType: .string) ?? "") }
+                    )
+                },
+                awaitPriorRestore: {},
+                promptForAccessibility: { prompts += 1 },
+                onPauseChanged: { pauses.append($0) }
+            )
+        }
+        func settle() async { try? await Task.sleep(for: .milliseconds(20)) }
+        func activate(_ processID: pid_t) async {
+            frontmost = processID
+            workspace.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
+            await settle() // Delivered through the main queue.
+        }
+
+        // Committed phrases, then the tail, in order. Caps Lock applies to each.
+        seed()
+        var session = makeSession(capsLock: true)
+        expect(!session.isPasteActive && !session.isRestorePending, "a new session owns the clipboard")
+        session.commit("one"); session.commit(" two")
+        expect(session.isPasteActive == false, "text that was not handed over yet must not delay Quit")
+        let completion = await session.finish(tail: " three")
+        expect(completion == .delivered && pasted == ["ONE", " TWO", " THREE"], "wrong typing order")
+        expect(session.deliveredText == "ONE TWO THREE", "wrong delivered text")
+        expect(session.isRestorePending && session.isPasteActive, "closing must be visible before any suspension")
+        await session.awaitPendingRestore()
+        expect(board.string(forType: .string) == "user clipboard", "the clipboard was not restored")
+        expect(!session.isPasteActive && !session.isRestorePending, "a closed session still blocks Quit")
+
+        // Held while another app is frontmost, typed on return.
+        seed()
+        session = makeSession()
+        session.commit("a")
+        await activate(200)
+        session.commit("b")
+        await activate(100)
+        expect(pasted == ["a", "b"] && pauses == [.windowSwitched, nil], "focus pause lost or reordered text")
+
+        // Cancel drops queued text. Waiting before it returns at once.
+        await session.awaitPendingRestore()
+        expect(session.isPasteActive && !session.isRestorePending, "a running session must owe a restore")
+        frontmost = 200
+        session.commit("never")
+        session.cancel()
+        session.commit("late")
+        await session.awaitPendingRestore()
+        expect(pasted == ["a", "b"], "a cancelled session typed text")
+        expect(board.string(forType: .string) == "user clipboard", "cancel did not restore the clipboard")
+
+        // Stopping while another app is frontmost types nothing.
+        seed()
+        session = makeSession()
+        frontmost = 200
+        let elsewhere = await session.finish(tail: "held")
+        await session.awaitPendingRestore()
+        expect(elsewhere == .undelivered(.windowSwitched) && pasted.isEmpty, "text was typed into another app")
+        expect(
+            session.summary == .init(segments: 1, undeliveredCharacters: 4, windowSwitchPauses: 1),
+            "wrong counts after a focus pause"
+        )
+        expect(board.string(forType: .string) == "user clipboard", "a focus pause lost the clipboard")
+
+        // The user's copy is permanent, replaces a focus pause, and is never overwritten.
+        seed()
+        session = makeSession()
+        session.commit("a")
+        await settle()
+        board.clearContents()
+        board.setString("copied", forType: .string)
+        await activate(200)
+        session.commit("b")
+        await activate(100)
+        await activate(200)
+        await activate(100)
+        let taken = await session.finish(tail: "c")
+        await session.awaitPendingRestore()
+        expect(taken == .undelivered(.clipboardChanged) && pasted == ["a"], "typing went on after the user copied")
+        expect(pauses == [.windowSwitched, nil, .clipboardChanged], "a clipboard pause must be permanent")
+        expect(board.string(forType: .string) == "copied", "the user's copy was overwritten")
+        expect(
+            session.summary == .init(
+                segments: 3, deliveredSegments: 1, undeliveredCharacters: 2, windowSwitchPauses: 1, clipboardTaken: true
+            ),
+            "wrong counts after a clipboard pause"
+        )
+
+        // Missing Accessibility prompts once, keeps the text, and is tried again on stop.
+        seed()
+        isTrusted = false
+        session = makeSession()
+        session.commit("a")
+        await settle()
+        session.commit("b")
+        await settle()
+        expect(pauses == [.pasteFailed, nil, .pasteFailed] && prompts == 1, "wrong Accessibility prompts")
+        isTrusted = true
+        let retried = await session.finish(tail: "")
+        await session.awaitPendingRestore()
+        expect(retried == .delivered && pasted == ["a", "b"], "a failed paste lost or reordered text")
+        expect(
+            session.summary == .init(segments: 2, deliveredSegments: 2, pasteFailurePauses: 2),
+            "wrong counts after a failed paste"
+        )
+        print("Live typing keeps order across focus, clipboard and paste failures")
+    }
+
+    /// Bilingual live typing with a scripted decoder: order, joining of queued phrases, and the tail.
+    @MainActor
+    static func checkSegmentPipeline() async throws {
+        actor Decoder {
+            private(set) var lengths: [Int] = []
+            private var gate: CheckedContinuation<Void, Never>?
+            private var holdsNext = false
+            var fails = false
+            func hold() { holdsNext = true }
+            func setFails() { fails = true }
+            func release() { gate?.resume(); gate = nil }
+            func decode(_ samples: [Float]) async throws -> DecodedSegment {
+                lengths.append(samples.count)
+                let number = lengths.count
+                if holdsNext {
+                    holdsNext = false
+                    await withCheckedContinuation { gate = $0 }
+                }
+                if fails { throw EngineFailure() }
+                let chunk = Qwen3ChunkDecodingStats(promptTokens: 10, generatedTokens: number, maxTokens: 50, stopReason: .eos)
+                return DecodedSegment(
+                    text: "Part \(number).", detectedLanguage: "English",
+                    stats: Qwen3DecodingStats(perChunk: [chunk]), processingSeconds: 0.5
+                )
+            }
+        }
+        @MainActor
+        final class Run {
+            let buffer = SampleAccumulator(uncommittedSampleCap: BilingualSegmentPipeline.uncommittedSampleCap)
+            let decoder = Decoder()
+            var committed: [String] = []
+            var errors = 0
+            private(set) var pipeline: BilingualSegmentPipeline!
+            init(trace: DictationSessionTrace? = nil) {
+                pipeline = BilingualSegmentPipeline(
+                    accumulator: buffer, vocabulary: DomainVocabulary(terms: []), trace: trace,
+                    decode: { [decoder] in try await decoder.decode($0) },
+                    onCommit: { [unowned self] in committed.append($0) },
+                    onError: { [unowned self] _ in errors += 1 }
+                )
+            }
+            /// Two seconds of sound, then one of silence: one sealed phrase.
+            func speak(silence: Int = 16_000) {
+                for (count, level) in [(32_000, Float(0.1)), (silence, 0)] where count > 0 {
+                    (0..<count).map { $0 % 2 == 0 ? level : -level }.withUnsafeBufferPointer(buffer.append)
+                    pipeline.ingest()
+                }
+            }
+            func settle() async { try? await Task.sleep(for: .milliseconds(20)) }
+        }
+
+        var run = Run()
+        run.speak()
+        await run.settle()
+        expect(run.committed == ["Part 1."], "a phrase was not committed after its pause")
+        expect(run.buffer.oldestAvailableSample > 32_000, "decoded audio was kept")
+
+        // Three phrases queue up behind a busy decoder and become one decode.
+        await run.decoder.hold()
+        run.speak()
+        await run.settle()
+        for _ in 0..<3 { run.speak() }
+        expect(run.buffer.oldestAvailableSample < 110_000, "queued audio was discarded")
+        await run.decoder.release()
+        await run.settle()
+        expect(run.committed == ["Part 1.", " Part 2.", " Part 3."], "wrong phrases after a busy decoder")
+        let lengths = await run.decoder.lengths
+        expect(lengths.count == 3 && lengths[2] > 3 * 32_000 && lengths[2] < 3 * 40_000, "queued phrases were not joined")
+
+        // The unfinished phrase comes back from stop and is not committed.
+        // Its audio reaches the buffer just before stop, so only `sealInput` reads it.
+        (0..<32_000).map { $0 % 2 == 0 ? Float(0.1) : -0.1 }.withUnsafeBufferPointer(run.buffer.append)
+        run.pipeline.sealInput()
+        expect(run.pipeline.hasWork, "the tail was not queued")
+        let tail = try await run.pipeline.drain()
+        let tailLength = await run.decoder.lengths.last ?? 0
+        expect(tailLength > 31_000, "the tail lost its audio: \(tailLength) samples")
+        expect(tail == " Part 4." && run.committed.count == 3, "wrong tail")
+        expect(run.pipeline.stats.chunks == 4 && run.pipeline.stats.generatedTokens == 10, "wrong total stats")
+        expect(run.pipeline.processingSeconds == 2, "wrong total processing time")
+
+        // Joined audio never exceeds 30 s.
+        run = Run()
+        await run.decoder.hold()
+        run.speak()
+        await run.settle()
+        for _ in 0..<18 { run.speak() }
+        await run.decoder.release()
+        await run.settle()
+        let joined = await run.decoder.lengths
+        expect(joined.count == 3 && joined.allSatisfy { $0 <= 480_000 }, "a joined decode was too long")
+        expect(run.errors == 0, "unexpected pipeline error")
+
+        // Silence needs no decode.
+        run = Run()
+        [Float](repeating: 0, count: 160_000).withUnsafeBufferPointer(run.buffer.append)
+        run.pipeline.sealInput()
+        expect(!run.pipeline.hasWork, "silence was queued")
+        let silence = try await run.pipeline.drain()
+        expect(silence.isEmpty, "silence produced text")
+
+        // An error while recording is reported once. During stop it is thrown instead.
+        run = Run()
+        await run.decoder.setFails()
+        run.speak()
+        await run.settle()
+        run.speak()
+        await run.settle()
+        expect(run.errors == 1, "expected one reported error")
+        run = Run()
+        await run.decoder.setFails()
+        run.speak(silence: 0)
+        run.pipeline.sealInput()
+        do { _ = try await run.pipeline.drain(); expect(false, "drain hid the failure") } catch {}
+        expect(run.errors == 0, "a failure during stop was reported twice")
+
+        // Nothing is committed after a cancel.
+        run = Run()
+        await run.decoder.hold()
+        run.speak()
+        await run.settle()
+        run.pipeline.cancel()
+        await run.decoder.release()
+        await run.settle()
+        expect(run.committed.isEmpty, "a cancelled recording typed text")
+
+        // Developer capture records phrases as they are decoded, and the tail.
+        let suite = FileManager.default.temporaryDirectory
+            .appendingPathComponent("saytype-pipeline-\(UUID().uuidString)").path
+        let defaults = UserDefaults(suiteName: suite)!
+        cleanup = {
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(atPath: suite + ".plist")
+        }
+        defer { cleanup(); cleanup = {} }
+        defaults.set(true, forKey: DebugCaptureOptions.sessionsKey)
+        let trace = DictationSessionTrace.begin(mode: .bilingual, deliveryMode: .continual, defaults: defaults)
+        run = Run(trace: trace)
+        run.speak()
+        await run.settle()
+        expect(trace?.processedTranscript == "Part 1.", "an interrupted recording would lose its phrases")
+        run.speak(silence: 0)
+        run.pipeline.sealInput()
+        _ = try await run.pipeline.drain()
+        expect(trace?.rawTranscript == "Part 1.\nPart 2.", "wrong raw transcript")
+        expect(trace?.processedTranscript == "Part 1. Part 2.", "wrong processed transcript")
+        expect(
+            trace?.decoding == .init(stats: run.pipeline.stats, detectedLanguage: "English", processingSeconds: 1),
+            "wrong decoding stats"
+        )
+        print("Segment pipeline keeps order, joins queued phrases up to 30 s, and returns the tail")
     }
 
     /// P7: capture off and on interleaved with a 10-minute recording, the longest the recorder allows.

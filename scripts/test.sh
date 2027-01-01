@@ -54,6 +54,7 @@ swiftc -target "$TARGET" -swift-version 6 -O -parse-as-library \
 swiftc -target "$TARGET" -swift-version 6 -O -parse-as-library \
   -I "$OPT_DIR" -L "$OPT_DIR" -lSayTypeCore \
   Sources/SayTypeApp/AppLog.swift \
+  Sources/SayTypeApp/BilingualSegmentPipeline.swift \
   Sources/SayTypeApp/CoreAudioInputDevice.swift \
   Sources/SayTypeApp/DebugAudioTap.swift \
   Sources/SayTypeApp/DictationConfiguration.swift \
@@ -61,6 +62,7 @@ swiftc -target "$TARGET" -swift-version 6 -O -parse-as-library \
   Sources/SayTypeApp/DictationEngine.swift \
   Sources/SayTypeApp/DictationSessionTrace.swift \
   Sources/SayTypeApp/KeyboardInputSource.swift \
+  Sources/SayTypeApp/LiveTypingSession.swift \
   Sources/SayTypeApp/NativeDictationService.swift \
   Sources/SayTypeApp/PCMBufferConverter.swift \
   Sources/SayTypeApp/PasteService.swift \
