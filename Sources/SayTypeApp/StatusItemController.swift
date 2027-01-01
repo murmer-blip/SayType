@@ -6,6 +6,7 @@ final class StatusItemController: NSObject {
     var onToggle: (() -> Void)?
     var onRequestPermissions: (() -> Void)?
     var onShowWalkthrough: (() -> Void)?
+    var onSelectDeliveryMode: ((DictationDeliveryMode) -> Void)?
     #if SAYTYPE_MLX
     var onSelectMode: ((DictationMode) -> Void)?
     var onStartBilingualDownload: (() -> Void)?
@@ -25,6 +26,7 @@ final class StatusItemController: NSObject {
     private let bilingualModeMenuItem = NSMenuItem(title: "Bilingual (English + 中文)", action: #selector(selectBilingualMode), keyEquivalent: "")
     private let removeBilingualModelMenuItem = NSMenuItem(title: "Remove Bilingual Model (680 MB)…", action: #selector(removeBilingualModel), keyEquivalent: "")
     #endif
+    private let liveTypingMenuItem = NSMenuItem(title: "Live Typing", action: #selector(toggleLiveTyping), keyEquivalent: "")
     private let microphoneMenuItem = NSMenuItem(title: "Microphone", action: nil, keyEquivalent: "")
     private let microphoneMenu = NSMenu(title: "Microphone")
     private let permissionMenuItem = NSMenuItem(title: "Request Permissions", action: #selector(requestPermissions), keyEquivalent: "")
@@ -34,6 +36,8 @@ final class StatusItemController: NSObject {
     private let iconSize = NSSize(width: 19, height: 19)
 
     private var currentState: SayTypeState = .idle
+    private var deliveryMode = DictationDeliveryMode.default
+    private var statusNotice: String?
     #if SAYTYPE_MLX
     private var currentMode: DictationMode = .default
     private var downloadState: Qwen3ModelDownloader.DownloadState = .idle
@@ -55,12 +59,29 @@ final class StatusItemController: NSObject {
         button.imagePosition = .imageOnly
         button.imageScaling = .scaleProportionallyUpOrDown
         button.contentTintColor = tintColor(for: state)
-        button.toolTip = "SayType: \(state.statusText)"
-        statusMenuItem.title = "SayType: \(state.statusText)"
+        let statusText = statusNotice ?? state.statusText
+        button.toolTip = "SayType: \(statusText)"
+        statusMenuItem.title = "SayType: \(statusText)"
+        updateLiveTypingMenuItem()
         microphoneMenuItem.isEnabled = !state.isBusy
         #if SAYTYPE_MLX
         updateModeMenuItems()
         #endif
+    }
+
+    func setDeliveryMode(_ mode: DictationDeliveryMode) {
+        deliveryMode = mode
+        updateLiveTypingMenuItem()
+    }
+
+    /// Takes effect with the next `render`, which the coordinator always sends right after.
+    func setStatusNotice(_ notice: String?) {
+        statusNotice = notice
+    }
+
+    private func updateLiveTypingMenuItem() {
+        liveTypingMenuItem.state = deliveryMode == .continual ? .on : .off
+        liveTypingMenuItem.isEnabled = !currentState.isBusy
     }
 
     #if SAYTYPE_MLX
@@ -121,6 +142,9 @@ final class StatusItemController: NSObject {
         menu.addItem(removeBilingualModelMenuItem)
         menu.addItem(NSMenuItem.separator())
         #endif
+        liveTypingMenuItem.target = self
+        menu.addItem(liveTypingMenuItem)
+        menu.addItem(NSMenuItem.separator())
         microphoneMenu.autoenablesItems = false
         microphoneMenu.delegate = self
         microphoneMenuItem.submenu = microphoneMenu
@@ -222,6 +246,11 @@ final class StatusItemController: NSObject {
 
     @objc private func toggle() {
         onToggle?()
+    }
+
+    @objc private func toggleLiveTyping() {
+        guard !currentState.isBusy else { return }
+        onSelectDeliveryMode?(deliveryMode == .continual ? .pasteAtEnd : .continual)
     }
 
     #if SAYTYPE_MLX
