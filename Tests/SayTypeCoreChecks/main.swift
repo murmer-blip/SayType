@@ -41,6 +41,10 @@ struct SayTypeCoreChecks {
         DecodingGuardChecks.run()
         DecodingStatsChecks.run()
         DebugCaptureChecks.run()
+        LiveTypingContractChecks.run()
+        TranscriptAssemblerChecks.run()
+        SpeechSegmenterChecks.run()
+        IncrementalBilingualChecks.run()
         print("SayTypeCoreChecks: all checks passed")
     }
 
