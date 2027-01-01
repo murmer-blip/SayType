@@ -4,6 +4,8 @@ import SayTypeCore
 import SayTypeQwenASR
 #endif
 
+/// `start` and `cancel` may be called while an earlier `start` or `stop` is still suspended. The
+/// earlier call must then leave the newer recording alone, and an earlier `start` must throw.
 @MainActor
 protocol DictationEngine: AnyObject {
     var requiresSpeechAuthorization: Bool { get }
@@ -45,7 +47,10 @@ final class BilingualDictationService: DictationEngine {
     private let recorder = AudioCaptureRecorder()
     private var vocabulary = DomainVocabulary.builtIn
     private var reloadTask: Task<Void, Error>?
-    private var hasActiveSessionLease = false
+    /// Goes up with every `start` and `cancel`.
+    private var generation: UInt64 = 0
+    /// The recording that holds the runtime's session lease.
+    private var leaseGeneration: UInt64?
     private var trace: DictationSessionTrace?
     /// Exists only during a `.continual` recording.
     private var pipeline: BilingualSegmentPipeline?
@@ -72,11 +77,15 @@ final class BilingualDictationService: DictationEngine {
         onError: @escaping (Error) -> Void
     ) async throws {
         _ = partial
-        await cancel()
+        let generation = supersede()
+        await endRecording()
+        try checkCurrent(generation)
         self.trace = trace
         vocabulary = VocabularyStore.load()
 
-        await acquireSessionLease()
+        await acquireSessionLease(for: generation)
+        // If superseded, the newer call has already released the lease.
+        try checkCurrent(generation)
         do {
             switch deliveryMode {
             case .pasteAtEnd:
@@ -89,7 +98,7 @@ final class BilingualDictationService: DictationEngine {
             trace?.microphone = recorder.selectedInput
             stopIngesting()
             pipeline = nil
-            await releaseSessionLease()
+            await releaseSessionLease(of: generation)
             throw error
         }
 
@@ -154,6 +163,7 @@ final class BilingualDictationService: DictationEngine {
 
     func stop(onLoadingModel: @escaping (Bool) -> Void) async throws -> String {
         guard let pipeline else { return try await stopBatch(onLoadingModel: onLoadingModel) }
+        let generation = self.generation
         self.pipeline = nil
         let debugAudio = recorder.stopLive()
         stopIngesting()
@@ -172,19 +182,20 @@ final class BilingualDictationService: DictationEngine {
                 pendingReload?.cancel()
             }
             let tail = try await pipeline.drain()
-            await releaseSessionLease()
+            await releaseSessionLease(of: generation)
             AppLog.write(
                 "bilingual live segments=\(pipeline.sealedSegments) decodes=\(pipeline.decodes) procSec=\(String(format: "%.2f", pipeline.processingSeconds)) lang=\(Qwen3DecodingStats.logSafeLanguage(pipeline.detectedLanguage)) tailChars=\(tail.count) \(pipeline.stats.summaryDescription)"
             )
             return tail
         } catch {
             pipeline.cancel()
-            await releaseSessionLease()
+            await releaseSessionLease(of: generation)
             throw error
         }
     }
 
     private func stopBatch(onLoadingModel: @escaping (Bool) -> Void) async throws -> String {
+        let generation = self.generation
         let samples = recorder.stop()
         let trace = self.trace
         self.trace = nil
@@ -195,7 +206,7 @@ final class BilingualDictationService: DictationEngine {
 
         if Qwen3ASRMelSpectrogram.isSilenceOrTooShort(samples) {
             pendingReload?.cancel()
-            await releaseSessionLease()
+            await releaseSessionLease(of: generation)
             AppLog.write("bilingual transcribe skipped reason=silence_or_too_short audioSec=\(String(format: "%.2f", Double(samples.count) / AudioCaptureRecorder.targetSampleRate))")
             return ""
         }
@@ -207,7 +218,7 @@ final class BilingualDictationService: DictationEngine {
                 samples: samples,
                 context: vocabulary.bilingualContextPrompt()
             )
-            await releaseSessionLease()
+            await releaseSessionLease(of: generation)
 
             AppLog.write(
                 "bilingual transcribe audioSec=\(String(format: "%.2f", output.audioDurationSeconds)) procSec=\(String(format: "%.2f", output.processingSeconds)) lang=\(Qwen3DecodingStats.logSafeLanguage(output.detectedLanguage)) chars=\(output.text.count) \(output.decoding.logDescription)"
@@ -222,7 +233,7 @@ final class BilingualDictationService: DictationEngine {
             trace?.processedTranscript = processed
             return processed
         } catch {
-            await releaseSessionLease()
+            await releaseSessionLease(of: generation)
             throw error
         }
     }
@@ -245,6 +256,22 @@ final class BilingualDictationService: DictationEngine {
     }
 
     func cancel() async {
+        supersede()
+        await endRecording()
+    }
+
+    @discardableResult
+    private func supersede() -> UInt64 {
+        generation &+= 1
+        return generation
+    }
+
+    private func checkCurrent(_ generation: UInt64) throws {
+        guard generation == self.generation else { throw CancellationError() }
+    }
+
+    /// Changes this object only before its first suspension.
+    private func endRecording() async {
         recorder.cancel()
         stopIngesting()
         pipeline?.cancel()
@@ -252,7 +279,7 @@ final class BilingualDictationService: DictationEngine {
         trace = nil
         reloadTask?.cancel()
         reloadTask = nil
-        await releaseSessionLease()
+        await releaseSessionLease(of: leaseGeneration)
     }
 
     private func stopIngesting() {
@@ -274,15 +301,15 @@ final class BilingualDictationService: DictationEngine {
         await runtime.unload(reason: reason)
     }
 
-    private func acquireSessionLease() async {
-        guard !hasActiveSessionLease else { return }
-        hasActiveSessionLease = true
+    private func acquireSessionLease(for generation: UInt64) async {
+        leaseGeneration = generation
         await runtime.beginRecordingSession()
     }
 
-    private func releaseSessionLease() async {
-        guard hasActiveSessionLease else { return }
-        hasActiveSessionLease = false
+    /// Does nothing if a newer recording holds the lease.
+    private func releaseSessionLease(of generation: UInt64?) async {
+        guard let generation, leaseGeneration == generation else { return }
+        leaseGeneration = nil
         await runtime.endRecordingSession()
     }
 }

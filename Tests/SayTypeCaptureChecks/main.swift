@@ -11,6 +11,27 @@ struct SayTypeCaptureChecks {
 
     struct EngineFailure: LocalizedError { var errorDescription: String? { "engine failed" } }
 
+    /// Suspends chosen calls until the check releases them, oldest first.
+    @MainActor
+    final class Gate {
+        var holds = 0
+        private var waiting: [CheckedContinuation<Void, any Error>] = []
+        var held: Int { waiting.count }
+
+        func pass() async throws {
+            guard holds > 0 else { return }
+            holds -= 1
+            try await withCheckedThrowingContinuation { waiting.append($0) }
+        }
+
+        func release(throwing error: (any Error)? = nil) {
+            let call = waiting.removeFirst()
+            if let error { call.resume(throwing: error) } else { call.resume() }
+        }
+    }
+
+    /// A held `start` or `stop` finishes normally even after a newer one began, which is the worst
+    /// case for the coordinator.
     @MainActor
     final class FakeEngine: DictationEngine {
         let requiresSpeechAuthorization = false
@@ -29,6 +50,11 @@ struct SayTypeCaptureChecks {
         /// Outlives `trace` only if something leaks it.
         weak var lastTrace: DictationSessionTrace?
         private(set) var trace: DictationSessionTrace?
+        let startGate = Gate(), stopGate = Gate(), cancelGate = Gate()
+        private(set) var startCount = 0
+        /// Calls from the coordinator only.
+        private(set) var cancelCount = 0
+        private(set) var onLoadingModel: ((Bool) -> Void)?
 
         init(sampleCount: Int) {
             let accumulator = SampleAccumulator(initialCapacity: sampleCount, maximumSampleCount: sampleCount)
@@ -44,7 +70,7 @@ struct SayTypeCaptureChecks {
             onAudioLevel: @escaping @MainActor @Sendable (Float) -> Void,
             onError: @escaping (Error) -> Void
         ) async throws {
-            await cancel()
+            startCount += 1
             self.deliveryMode = deliveryMode
             self.onCommit = onCommit
             self.onAudioLevel = onAudioLevel
@@ -52,22 +78,29 @@ struct SayTypeCaptureChecks {
             lastTrace = trace
             self.onError = onError
             trace?.microphone = AudioInputCandidate(id: 1, name: "Test Microphone", inputChannelCount: 1, transport: .virtual)
+            try await startGate.pass()
             if failsToStart { throw EngineFailure() }
         }
 
         func stop(onLoadingModel: @escaping (Bool) -> Void) async throws -> String {
             let trace = self.trace
             self.trace = nil
+            self.onLoadingModel = onLoadingModel
             trace?.samples = samples
             commitsWhileStopping.forEach { onCommit?($0) }
             await Task.yield()
+            try await stopGate.pass()
             if failsToStop { throw EngineFailure() }
             trace?.rawTranscript = transcript
             trace?.processedTranscript = transcript
             return transcript
         }
 
-        func cancel() async { trace = nil }
+        func cancel() async {
+            cancelCount += 1
+            trace = nil
+            try? await cancelGate.pass()
+        }
     }
 
     @MainActor
@@ -90,6 +123,8 @@ struct SayTypeCaptureChecks {
         /// What each synthetic Command-V found on the pasteboard.
         private(set) var pasted: [String] = []
         private(set) var pillStates: [RecordingPillState] = []
+        private(set) var states: [SayTypeState] = []
+        let permissionGate = Gate(), pasteGate = Gate()
         private(set) var notice: String?
         var frontmost: pid_t = 100
         let workspace = NotificationCenter()
@@ -120,11 +155,12 @@ struct SayTypeCaptureChecks {
                     sendPaste: { [unowned self] in
                         if pasteFails { throw EngineFailure() }
                         pastedAt = .now
+                        pasted.append(board.string(forType: .string) ?? "")
                     },
-                    waitBeforePaste: {},
+                    waitBeforePaste: { [pasteGate] in try await pasteGate.pass() },
                     restoreDelay: .zero
                 ),
-                requestMicrophoneAccess: {},
+                requestMicrophoneAccess: { [permissionGate] in try await permissionGate.pass() },
                 makeDebugStore: { [unowned self] in
                     storeCount += 1
                     let store = DebugSessionStore(directory: directory, limits: limits, log: { AppLog.write($0) })
@@ -150,7 +186,10 @@ struct SayTypeCaptureChecks {
                 },
                 frontmostProcessID: { [unowned self] in frontmost },
                 workspaceNotifications: workspace,
-                stateChanged: { [unowned self] in state = $0 }
+                stateChanged: { [unowned self] in
+                    state = $0
+                    states.append($0)
+                }
             )
             coordinator.onPillStateChanged = { [unowned self] in pillStates.append($0) }
             coordinator.onStatusNoticeChanged = { [unowned self] in notice = $0 }
@@ -179,7 +218,7 @@ struct SayTypeCaptureChecks {
             }
         }
 
-        private var isRecording: Bool { if case .recording = state { true } else { false } }
+        var isRecording: Bool { if case .recording = state { true } else { false } }
         private var isSettled: Bool { switch state { case .finished, .failed: true; default: false } }
 
         func start() async {
@@ -283,6 +322,8 @@ struct SayTypeCaptureChecks {
         try await checkSegmentPipeline()
         try await checkLiveTyping()
         try await checkLiveTypingInterruptions()
+        await checkOverlappingStarts()
+        try await checkOverlappingStops()
         await checkLiveTypingQuitAndAlerts()
         await checkStopToPasteLatency()
         AppLog.flush()
@@ -1043,6 +1084,193 @@ struct SayTypeCaptureChecks {
         expect(h.pasted.last?.lowercased() == "z", "text recognized before the failure was lost")
         record = try h.record(h.newFiles().json[0])
         expect(record["outcome"] as? String == "transcription_failed", "wrong failure outcome")
+    }
+
+    /// Runs `resume`, which lets something left over from an earlier dictation continue, and checks
+    /// that the current recording does not notice. Then stops it and checks that it pasted.
+    @MainActor
+    static func expectUndisturbed(
+        _ h: Harness, _ name: String, line: UInt = #line, by resume: () -> Void
+    ) async {
+        expect(h.isRecording, "\(name): the new dictation is not recording", line: line)
+        let (starts, cancels, pastes) = (h.engine.startCount, h.engine.cancelCount, h.pasted.count)
+        let (states, pills) = (h.states.count, h.pillStates.count)
+        resume()
+        await h.settle()
+        expect(h.engine.startCount == starts, "\(name): the engine was started again", line: line)
+        expect(h.engine.cancelCount == cancels, "\(name): the new engine was cancelled", line: line)
+        expect(h.pasted.count == pastes, "\(name): the old dictation pasted", line: line)
+        expect(h.states.count == states && h.pillStates.count == pills, "\(name): the state changed", line: line)
+
+        h.engine.transcript = "new"
+        await h.stop()
+        h.engine.transcript = transcript
+        expect(h.pasted.count == pastes + 1, "\(name): the new dictation did not paste once", line: line)
+        expect(h.pasted.last?.lowercased() == "new", "\(name): wrong text", line: line)
+        if case .finished = h.currentState {} else { expect(false, "\(name): the new dictation failed", line: line) }
+        await h.quit()
+        expect(h.clipboard == "user clipboard", "\(name): the clipboard was not restored", line: line)
+    }
+
+    /// `setFailure` ends the busy state while a start is suspended, so the user can start again.
+    @MainActor
+    static func checkOverlappingStarts() async {
+        let hotkey = "Hotkey unavailable"
+        for mode in [DictationDeliveryMode.pasteAtEnd, .continual] {
+            let h = Harness(sampleCount: 16, deliveryMode: mode)
+            defer { h.finish() }
+            h.copy("user clipboard")
+
+            /// Starts a dictation that stays suspended in `gate`, then fails it from outside.
+            func startAndFail(in gate: Gate) async {
+                gate.holds = 1
+                let held = gate.held
+                h.toggle()
+                await h.wait { gate.held == held + 1 }
+                h.setFailure(hotkey)
+                expect(h.pillStates.last == .hidden, "\(mode): an abandoned start left the pill open")
+            }
+
+            for (place, gate) in [("permission prompt", h.permissionGate), ("engine start", h.engine.startGate)] {
+                for error in [nil, EngineFailure()] as [EngineFailure?] {
+                    let name = "\(mode), \(place), \(error == nil ? "returns" : "throws")"
+
+                    // A newer dictation is recording.
+                    await startAndFail(in: gate)
+                    await h.start()
+                    await expectUndisturbed(h, name) { gate.release(throwing: error) }
+
+                    // Nothing else was started: clean up, and keep the message from `setFailure`.
+                    await startAndFail(in: gate)
+                    await h.settle()
+                    let (starts, cancels) = (h.engine.startCount, h.engine.cancelCount)
+                    gate.release(throwing: error)
+                    await h.settle()
+                    expect(h.engine.startCount == starts, "\(name): an abandoned start reached the engine")
+                    expect(h.engine.cancelCount > cancels, "\(name): an abandoned start left the engine running")
+                    expect(h.currentState == .failed(message: hotkey), "\(name): the failure was overwritten")
+                    await h.start()
+                    await expectUndisturbed(h, "\(name), afterwards") {}
+                }
+            }
+
+            // Both starts are inside the engine at once.
+            await startAndFail(in: h.engine.startGate)
+            h.engine.startGate.holds = 1
+            h.toggle()
+            await h.wait { h.engine.startGate.held == 2 }
+            let cancels = h.engine.cancelCount
+            h.engine.startGate.release()
+            await h.settle()
+            expect(h.currentState == .preparing, "\(mode): the old start ended the new one")
+            expect(h.engine.cancelCount == cancels, "\(mode): the old start cancelled the new one")
+            h.engine.startGate.release()
+            await h.wait { h.isRecording }
+            await expectUndisturbed(h, "\(mode), both starting") {}
+
+            // A start waits for the cancel of the recording before it. Replaced there, it does nothing.
+            await h.start()
+            h.setFailure(hotkey)
+            h.engine.cancelGate.holds = 1
+            let starts = h.engine.startCount
+            h.toggle()
+            await h.wait { h.engine.cancelGate.held == 1 }
+            h.setFailure(hotkey)
+            h.toggle()
+            await h.settle()
+            expect(h.engine.startCount == starts, "\(mode): a start did not wait for the cancel before it")
+            h.engine.cancelGate.release()
+            await h.wait { h.isRecording }
+            await h.settle()
+            expect(h.engine.startCount == starts + 1, "\(mode): a replaced start reached the engine")
+            await expectUndisturbed(h, "\(mode), waiting for a cancel") {}
+
+            // An engine error after `setFailure` still closes the recording.
+            await h.start()
+            h.setFailure(hotkey)
+            let before = h.engine.cancelCount
+            h.engine.onError?(EngineFailure())
+            await h.settle()
+            expect(h.engine.cancelCount == before + 1, "\(mode): a broken recording was left open")
+            expect(h.currentState == .failed(message: "engine failed"), "\(mode): the engine error was hidden")
+        }
+        print("An abandoned start never touches a newer dictation")
+    }
+
+    /// The same while a stop is suspended.
+    @MainActor
+    static func checkOverlappingStops() async throws {
+        for mode in [DictationDeliveryMode.pasteAtEnd, .continual] {
+            let h = Harness(sampleCount: 16, deliveryMode: mode)
+            defer { h.finish() }
+            h.copy("user clipboard")
+            h.set(sessions: true, audio: false)
+
+            /// Stops a recording that stays suspended in `gate`, then fails it from outside.
+            func stopAndFail(in gate: Gate) async {
+                await h.start()
+                if mode == .continual {
+                    h.engine.onCommit?("typed") // The clipboard now holds dictated text.
+                    await h.settle()
+                }
+                gate.holds = 1
+                h.toggle()
+                await h.wait { gate.held == 1 }
+                h.setFailure("Hotkey unavailable")
+            }
+            func expectInterrupted(_ name: String) throws {
+                let outcomes = try h.newFiles().json.map { try h.record($0)["outcome"] as? String }
+                expect(Set(outcomes) == ["interrupted", "pasted"] && outcomes.count == 2, "\(name): wrong captures")
+            }
+
+            for error in [nil, EngineFailure()] as [EngineFailure?] {
+                let name = "\(mode), stop \(error == nil ? "returns" : "throws")"
+                await stopAndFail(in: h.engine.stopGate)
+                let lateCommit = h.engine.onCommit
+                await h.start()
+                await expectUndisturbed(h, name) {
+                    lateCommit?("late")
+                    h.engine.stopGate.release(throwing: error)
+                }
+                try expectInterrupted(name)
+            }
+
+            // Both are stopping. The old one must not show its model loading, or its text.
+            await stopAndFail(in: h.engine.stopGate)
+            let oldLoading = h.engine.onLoadingModel
+            await h.start()
+            h.engine.stopGate.holds = 1
+            h.toggle()
+            await h.wait { h.engine.stopGate.held == 2 }
+            let (states, pastes, cancels) = (h.states.count, h.pasted.count, h.engine.cancelCount)
+            oldLoading?(true)
+            h.engine.stopGate.release()
+            await h.settle()
+            expect(h.states.count == states, "\(mode): the old stop changed the state")
+            expect(h.pasted.count == pastes && h.engine.cancelCount == cancels, "\(mode): the old stop went on")
+            h.engine.stopGate.release()
+            await h.wait { if case .finished = h.currentState { true } else { false } }
+            expect(h.pasted.count == pastes + 1, "\(mode): the new dictation did not paste once")
+            await h.quit()
+            try expectInterrupted("\(mode), both stopping")
+
+            // Without a newer dictation the text is still delivered.
+            await stopAndFail(in: h.engine.stopGate)
+            h.engine.stopGate.release()
+            await h.wait { if case .finished = h.currentState { true } else { false } }
+            expect(h.pasted.last?.lowercased() == transcript, "\(mode): a failure elsewhere lost the dictation")
+            await h.quit()
+
+            if mode == .pasteAtEnd {
+                // The transcript is on the clipboard, but Command-V was not sent yet.
+                _ = h.newFiles()
+                await stopAndFail(in: h.pasteGate)
+                await h.start()
+                await expectUndisturbed(h, "\(mode), before the paste") { h.pasteGate.release() }
+                try expectInterrupted("\(mode), before the paste")
+            }
+        }
+        print("A replaced stop never pastes, cancels or changes the state")
     }
 
     /// Quit and modal alerts treat live typing like a classic paste.

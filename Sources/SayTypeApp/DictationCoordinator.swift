@@ -7,8 +7,8 @@ import SayTypeQwenASR
 
 @MainActor
 final class DictationCoordinator {
-    /// Everything that belongs to one dictation. Callbacks compare `id`, so a late one from an
-    /// earlier dictation is ignored.
+    /// Everything that belongs to one dictation. `id` is its `sessionGeneration`. Callbacks compare
+    /// it, so a late one from an earlier dictation is ignored.
     private struct Session {
         let id: UInt64
         let engine: any DictationEngine
@@ -45,10 +45,18 @@ final class DictationCoordinator {
 
     private var state: SayTypeState = .idle
     private var resetTask: Task<Void, Never>?
+    /// Every engine cancel. A start waits for it, so a late cancel cannot reach the new recording.
     private var pendingCancelTask: Task<Void, Never>?
+    /// Cancelled by the next start, which also stops a paste that was not sent yet.
+    private var stopTask: Task<Void, Never>?
     /// The dictation being started or recorded. Cleared before anything is awaited on stop.
     private var session: Session?
-    private var lastSessionID: UInt64 = 0
+    /// Goes up with every start. `setFailure` can end the busy state while a start or stop is still
+    /// suspended, so those compare it after each await: once it moved on, the engine, the UI state
+    /// and the keyboard belong to the newer dictation.
+    private var sessionGeneration: UInt64 = 0
+    /// The start in progress. nil once it is recording, failed, or was abandoned.
+    private var startingGeneration: UInt64?
     /// Kept until the clipboard is back, so the next paste can wait for it.
     private var latestLiveTyping: LiveTypingSession?
     private var pillState = RecordingPillState.hidden
@@ -190,17 +198,18 @@ final class DictationCoordinator {
     /// Waits only for the clipboard, never for the engine, a decode or the model.
     /// Must not call `readyForModalAlert`, which waits for the same things from outside.
     private func endLiveTypingForTermination() async {
-        let interrupted = session
-        session = nil
-        if let interrupted {
-            pendingCancelTask = Task { await interrupted.engine.cancel() }
+        let interrupted = session != nil || startingGeneration != nil
+        startingGeneration = nil
+        if let session {
+            self.session = nil
+            cancelEngine(session.engine)
         }
         let liveTyping = latestLiveTyping
         liveTyping?.cancel()
         await liveTyping?.awaitPendingRestore()
 
         terminationTask = nil
-        if interrupted != nil {
+        if interrupted {
             showPill(.hidden)
             publish(.idle)
         }
@@ -218,7 +227,13 @@ final class DictationCoordinator {
         performToggle(fromHotKey: false)
     }
 
+    /// Abandons a start in progress. A dictation that is already recording or stopping goes on.
     func setFailure(_ message: String) {
+        if startingGeneration != nil {
+            startingGeneration = nil
+            closeSession()
+            showPill(.hidden)
+        }
         // Not about a dictation, so it stays in the menu.
         publish(.failed(message: message), updatesPill: false)
     }
@@ -263,13 +278,23 @@ final class DictationCoordinator {
         case .start:
             beginRecording()
         case .stop:
-            Task { await stopAndPaste() }
+            stopTask = Task { await stopAndPaste() }
         case .ignore:
             break
         }
     }
 
     private func beginRecording() {
+        sessionGeneration &+= 1
+        let generation = sessionGeneration
+        startingGeneration = generation
+        resetTask?.cancel()
+        // `setFailure` can end the busy state without ending the dictation. Close it first, or its
+        // text would be typed into this one, or captured as the user's clipboard.
+        stopTask?.cancel()
+        closeSession()
+        latestLiveTyping?.cancel()
+
         let conditions = StartConditions(
             targetProcessID: frontmostProcessID(),
             capsLock: CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift),
@@ -279,40 +304,36 @@ final class DictationCoordinator {
         if state != .hotkeyReceived { publish(.preparing) }
         onWillStartRecording?()
         AppLog.write("caps lock at recording start enabled=\(conditions.capsLock)")
-        Task { await startRecording(conditions) }
+        Task { await startRecording(conditions, generation: generation) }
     }
 
-    private func startRecording(_ conditions: StartConditions) async {
-        resetTask?.cancel()
-        if let cancelTask = pendingCancelTask {
-            publish(.preparing)
+    private func startRecording(_ conditions: StartConditions, generation: UInt64) async {
+        guard startingGeneration == generation else { return }
+        if pendingCancelTask != nil { publish(.preparing) }
+        while let cancelTask = pendingCancelTask {
             await cancelTask.value
             if pendingCancelTask == cancelTask {
                 pendingCancelTask = nil
             }
         }
+        // Abandoned, or replaced by a newer start, during the wait above.
+        guard startingGeneration == generation else { return }
 
         if currentMode == .bilingual && !isBilingualModelInstalled() {
             AppLog.write("start recording aborted: bilingual model missing on disk")
+            startingGeneration = nil
             applyModeChange(to: .appleFollowKeyboard)
             publish(.failed(message: "Bilingual model files are missing. Download it again from the menu."))
             return
         }
-
-        // `setFailure` can end the busy state without ending the dictation. Close it first, or its
-        // text would be captured as the user's clipboard.
-        if let stale = self.session {
-            self.session = nil
-            stale.liveTyping?.cancel()
-            await stale.engine.cancel()
-        }
-        // Quit can arrive during the waits above.
+        // Quit can arrive during the wait too.
         guard terminationTask == nil else {
+            startingGeneration = nil
             publish(.idle)
             return
         }
 
-        let session = makeSession(conditions)
+        let session = makeSession(conditions, generation: generation)
         let engine = session.engine
         self.session = session
         do {
@@ -322,9 +343,12 @@ final class DictationCoordinator {
             publish(.preparing)
             if engine.requiresSpeechAuthorization {
                 try await PermissionPrompter.requestSpeechAuthorization()
+                try checkStillStarting(generation)
                 AppLog.write("speech permission ok")
             }
             try await requestMicrophoneAccess()
+            // The engine may already belong to a newer dictation.
+            try checkStillStarting(generation)
             AppLog.write("microphone permission ok")
             try await engine.start(
                 deliveryMode: conditions.deliveryMode,
@@ -344,27 +368,57 @@ final class DictationCoordinator {
                     self?.handleRuntimeRecordingFailure(error, sessionID: id)
                 }
             )
-            guard self.session?.id == session.id else {
-                // Quit ended this dictation while it was starting.
-                await engine.cancel()
-                return
-            }
+            try checkStillStarting(generation)
+            startingGeneration = nil
             AppLog.write("recording started mode=\(currentMode.rawValue)")
             publish(.recording(partialText: "", isLiveTypingPaused: session.liveTyping?.pauseReason != nil))
         } catch {
-            self.session = nil
+            guard startingGeneration == generation else {
+                // `setFailure`, Quit or a newer start already closed this dictation and set the state.
+                AppLog.write("start recording abandoned")
+                // The engine may have started after that close. A newer start has closed it itself.
+                if isLatest(session) { cancelEngine(session.engine) }
+                return
+            }
             logError("start recording failed", error: error)
-            session.liveTyping?.cancel()
-            recordLiveTyping(of: session)
-            await engine.cancel()
-            publish(.failed(message: friendly(error)))
+            closeSession()
+            await pendingCancelTask?.value
+            if startingGeneration == generation {
+                startingGeneration = nil
+                publish(.failed(message: friendly(error)))
+            }
             submit(session.trace, outcome: .startFailed, error: error)
         }
     }
 
-    private func makeSession(_ conditions: StartConditions) -> Session {
-        lastSessionID &+= 1
-        let id = lastSessionID
+    private func checkStillStarting(_ generation: UInt64) throws {
+        guard startingGeneration == generation else { throw CancellationError() }
+    }
+
+    /// False once a newer dictation began, which then owns the engine, the UI state and the keyboard.
+    private func isLatest(_ session: Session) -> Bool {
+        session.id == sessionGeneration
+    }
+
+    /// Ends the dictation being started or recorded, if any, without changing the state.
+    private func closeSession() {
+        guard let session else { return }
+        self.session = nil
+        session.liveTyping?.cancel()
+        recordLiveTyping(of: session)
+        cancelEngine(session.engine)
+    }
+
+    /// Call only while no newer dictation uses `engine`.
+    private func cancelEngine(_ engine: any DictationEngine) {
+        let earlier = pendingCancelTask
+        pendingCancelTask = Task {
+            await engine.cancel()
+            await earlier?.value
+        }
+    }
+
+    private func makeSession(_ conditions: StartConditions, generation id: UInt64) -> Session {
         let trace = DictationSessionTrace.begin(
             mode: currentMode, deliveryMode: conditions.deliveryMode, defaults: defaults
         )
@@ -381,7 +435,9 @@ final class DictationCoordinator {
                 capsLock: conditions.capsLock,
                 notificationCenter: workspaceNotifications,
                 makeEmitter: makeEmitter,
-                awaitPriorRestore: { [pasteService] in
+                awaitPriorRestore: { [pasteService, stopTask] in
+                    // A replaced dictation may still be sending its paste keystrokes.
+                    if pasteService.isPasteActive { await stopTask?.value }
                     await pasteService.awaitPendingRestore()
                     await previous?.awaitPendingRestore()
                 },
@@ -401,15 +457,11 @@ final class DictationCoordinator {
     }
 
     private func handleRuntimeRecordingFailure(_ error: Error, sessionID: UInt64) {
-        guard case .recording = state, let session, session.id == sessionID else { return }
-        self.session = nil
+        guard startingGeneration == nil, let session, session.id == sessionID else { return }
         logError("recording interrupted", error: error)
-        let liveTyping = session.liveTyping
-        liveTyping?.cancel()
-        recordLiveTyping(of: session)
-        pendingCancelTask = Task { await session.engine.cancel() }
+        closeSession()
 
-        let typedText = liveTyping?.deliveredText ?? ""
+        let typedText = session.liveTyping?.deliveredText ?? ""
         publish(.failed(message: typedText.isEmpty ? friendly(error) : "Dictation ended early. \(friendly(error))"))
         submit(session.trace, outcome: .interrupted, error: error, pastedText: typedText.isEmpty ? nil : typedText)
     }
@@ -422,8 +474,8 @@ final class DictationCoordinator {
         AppLog.write("stop recording requested mode=\(currentMode.rawValue)")
         let partial = session.engine.currentText
         publish(.transcribing(partialText: partial))
-        let onLoadingModel: (Bool) -> Void = { [weak self] isLoadingModel in
-            guard let self else { return }
+        let onLoadingModel: (Bool) -> Void = { [weak self, id = session.id] isLoadingModel in
+            guard let self, self.sessionGeneration == id else { return }
             switch self.state {
             case .transcribing, .loadingModel:
                 self.publish(isLoadingModel ? .loadingModel : .transcribing(partialText: partial))
@@ -448,6 +500,7 @@ final class DictationCoordinator {
         var failureOutcome = DebugSessionRecord.Outcome.transcriptionFailed
         do {
             let transcript = try await session.engine.stop(onLoadingModel: onLoadingModel)
+            guard isLatest(session) else { return submitReplaced(session) }
             let text = TranscriptCapitalization.applyingCapsLock(to: transcript, enabled: session.capsLock)
             AppLog.write("transcription finished chars=\(text.count)")
             guard !text.isEmpty else {
@@ -460,16 +513,22 @@ final class DictationCoordinator {
             publish(.pasting(text: text))
             // An earlier live dictation may still be restoring the user's clipboard.
             await latestLiveTyping?.awaitPendingRestore()
+            guard isLatest(session) else { return submitReplaced(session) }
+            // A newer start cancels this task, and then nothing is pasted unless it was already sent.
             try await pasteService.copyAndPaste(text)
             let stopToPasteMs = (ContinuousClock.now - stopRequestedAt) / .milliseconds(1)
             AppLog.write("paste posted chars=\(text.count) stopToPasteMs=\(Int(stopToPasteMs))")
-            publish(.finished(text: text))
-            scheduleReset()
+            if isLatest(session) {
+                publish(.finished(text: text))
+                scheduleReset()
+            }
             submit(trace, outcome: .pasted, pastedText: text, stopToPasteMs: stopToPasteMs)
         } catch {
+            guard isLatest(session) else { return submitReplaced(session) }
             logError("stop recording failed", error: error)
-            await session.engine.cancel()
-            publish(.failed(message: friendly(error)))
+            cancelEngine(session.engine)
+            await pendingCancelTask?.value
+            if isLatest(session) { publish(.failed(message: friendly(error))) }
             submit(trace, outcome: failureOutcome, error: error)
         }
     }
@@ -489,7 +548,16 @@ final class DictationCoordinator {
             // Phrases recognized before the failure are still typed below.
             logError("stop recording failed", error: error)
             engineError = error
-            await session.engine.cancel()
+            if isLatest(session) {
+                cancelEngine(session.engine)
+                await pendingCancelTask?.value
+            }
+        }
+        guard isLatest(session) else {
+            // The newer start closed `liveTyping`, so nothing more is typed. Its clipboard restore
+            // runs on its own, and the newer dictation waits for it before typing.
+            recordLiveTyping(of: session)
+            return submitReplaced(session)
         }
 
         publish(.pasting(text: tail))
@@ -507,6 +575,7 @@ final class DictationCoordinator {
             "live typing finished chars=\(typedText.count) segments=\(counts.segments) delivered=\(counts.deliveredSegments) undeliveredChars=\(counts.undeliveredCharacters) stopToPasteMs=\(stopToPasteMs.map { String(Int($0)) } ?? "none")"
         )
 
+        guard isLatest(session) else { return submitReplaced(session) }
         if let engineError {
             publish(.failed(message: friendly(engineError)))
             submit(session.trace, outcome: .transcriptionFailed, error: engineError, pastedText: pastedText)
@@ -528,6 +597,18 @@ final class DictationCoordinator {
                 session.trace, outcome: .pasteFailed, failureReason: reason.stoppedMessage, pastedText: pastedText
             )
         }
+    }
+
+    /// For a stopped dictation that a newer one replaced. Leaves the engine and the state alone.
+    private func submitReplaced(_ session: Session) {
+        AppLog.write("stop recording abandoned: a newer dictation started")
+        let typedText = session.liveTyping?.deliveredText ?? ""
+        submit(
+            session.trace,
+            outcome: .interrupted,
+            failureReason: "A newer dictation started.",
+            pastedText: typedText.isEmpty ? nil : typedText
+        )
     }
 
     /// Call once per live dictation, after it finished or was cancelled.

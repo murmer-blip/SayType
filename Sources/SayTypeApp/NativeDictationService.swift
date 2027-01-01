@@ -29,6 +29,8 @@ enum DictationError: LocalizedError {
 @MainActor
 final class NativeDictationService: DictationEngine {
     var requiresSpeechAuthorization: Bool { true }
+    /// Goes up with every `start` and `cancel`.
+    private var generation: UInt64 = 0
     private var engine: AVAudioEngine?
     private var analyzer: SpeechAnalyzer?
     private var transcriber: DictationTranscriber?
@@ -72,7 +74,9 @@ final class NativeDictationService: DictationEngine {
         onAudioLevel: @escaping @MainActor @Sendable (Float) -> Void,
         onError: @escaping (Error) -> Void
     ) async throws {
-        await cancel()
+        let generation = supersede()
+        await endRecording()
+        try checkCurrent(generation)
         self.deliveryMode = deliveryMode
         self.trace = trace
         commitHandler = onCommit
@@ -82,10 +86,12 @@ final class NativeDictationService: DictationEngine {
         invalidateRewriteCache()
 
         let locale = await preferredLocale()
+        try checkCurrent(generation)
         badge = locale.language.languageCode?.identifier.uppercased() ?? locale.identifier
         let transcriber = DictationTranscriber(locale: locale, preset: DictationConfiguration.preset)
         let modules: [any SpeechModule] = [transcriber]
         try await ensureAssets(for: modules)
+        try checkCurrent(generation)
 
         let engine = AVAudioEngine()
         var started = false
@@ -121,6 +127,8 @@ final class NativeDictationService: DictationEngine {
         )
         try await analyzer.prepareToAnalyze(in: analyzerFormat)
         await applyVocabularyContext(to: analyzer)
+        // No suspension after this, so a superseded start never touches the newer recording.
+        try checkCurrent(generation)
 
         let analyzerInput = AnalyzerInputStream.make(bufferingNewest: 32)
         continuation = analyzerInput.continuation
@@ -134,9 +142,11 @@ final class NativeDictationService: DictationEngine {
         resultsTask = Task { @MainActor [weak self, transcriber] in
             do {
                 for try await result in transcriber.results {
+                    guard self?.generation == generation else { return }
                     self?.receive(String(result.text.characters), isFinal: result.isFinal)
                 }
             } catch {
+                guard self?.generation == generation else { return }
                 self?.partialHandler?(self?.currentText ?? "")
             }
         }
@@ -160,10 +170,16 @@ final class NativeDictationService: DictationEngine {
         )
         tapInstalled = true
 
-        try engine.start()
+        // Observed before starting, so a change right after the start is not missed.
+        if deliveryMode == .continual { observeConfigurationChanges(of: engine, onError: onError) }
+        do {
+            try engine.start()
+        } catch {
+            stopObservingConfigurationChanges()
+            throw error
+        }
         started = true
         self.engine = engine
-        if deliveryMode == .continual { observeConfigurationChanges(of: engine, onError: onError) }
     }
 
     private func receive(_ text: String, isFinal: Bool) {
@@ -209,15 +225,25 @@ final class NativeDictationService: DictationEngine {
 
     func stop(onLoadingModel: @escaping (Bool) -> Void) async throws -> String {
         _ = onLoadingModel
+        let generation = self.generation
+        let trace = self.trace
+        // Read once: after a suspension these could belong to a newer recording.
+        let (analyzer, analysisTask, resultsTask) = (self.analyzer, self.analysisTask, self.resultsTask)
         teardownEngine()
         trace?.samples = debugTap?.takeAllSamples() ?? []
         continuation?.finish()
 
-        try await analyzer?.finalizeAndFinishThroughEndOfInput()
-        try await analysisTask?.value
+        do {
+            try await analyzer?.finalizeAndFinishThroughEndOfInput()
+            try await analysisTask?.value
+        } catch {
+            if generation == self.generation { await cancel() }
+            throw error
+        }
         // Finalization closes the result sequence. Drain it before reading the text
         // so the last final result (including whitespace/emoji revisions) is kept.
         await resultsTask?.value
+        try checkCurrent(generation)
 
         // Read before draining, which clears the volatile text.
         trace?.rawTranscript = assembler.text
@@ -235,18 +261,38 @@ final class NativeDictationService: DictationEngine {
     }
 
     func cancel() async {
-        teardownEngine()
+        supersede()
+        await endRecording()
+    }
+
+    @discardableResult
+    private func supersede() -> UInt64 {
+        generation &+= 1
+        return generation
+    }
+
+    private func checkCurrent(_ generation: UInt64) throws {
+        guard generation == self.generation else { throw CancellationError() }
+    }
+
+    /// Changes this object only before its first suspension.
+    private func endRecording() async {
         continuation?.finish()
+        let (analyzer, analysisTask, resultsTask) = (self.analyzer, self.analysisTask, self.resultsTask)
+        clearSession()
         await analyzer?.cancelAndFinishNow()
         analysisTask?.cancel()
         resultsTask?.cancel()
-        clearSession()
     }
 
-    private func teardownEngine() {
+    private func stopObservingConfigurationChanges() {
         if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
         configurationObserver = nil
         configurationErrorHandler = nil
+    }
+
+    private func teardownEngine() {
+        stopObservingConfigurationChanges()
         guard let engine else { return }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
