@@ -368,6 +368,33 @@ final class Qwen3ASRModel: Module {
         )
     }
 
+    /// Decodes one live-typing segment (at most 30 s) without splitting it. The caller checks for silence.
+    func transcribeSegment(
+        samples: [Float],
+        melExtractor: Qwen3ASRMelSpectrogram,
+        tokenizer: Qwen2BPETokenizer,
+        context: String,
+        language: String?,
+        promptCache: Qwen3PromptCache?
+    ) -> Qwen3TranscriptionOutput {
+        let start = CFAbsoluteTimeGetCurrent()
+        let result = transcribeChunk(
+            samples: samples,
+            melExtractor: melExtractor,
+            tokenizer: tokenizer,
+            context: context,
+            language: language,
+            promptCache: promptCache
+        )
+        return Qwen3TranscriptionOutput(
+            text: result.text,
+            detectedLanguage: result.detectedLanguage,
+            processingSeconds: CFAbsoluteTimeGetCurrent() - start,
+            audioDurationSeconds: Double(samples.count) / Double(Qwen3ASRConfig.sampleRate),
+            decoding: Qwen3DecodingStats(perChunk: [result.stats])
+        )
+    }
+
     /// Transcribes arbitrary-length 16 kHz mono Float32 audio with silence guard and 60s chunking.
     func transcribe(
         samples: [Float],
@@ -434,34 +461,19 @@ final class Qwen3ASRModel: Module {
         )
     }
 
-    private static let noSpaceLanguages: Set<String> = ["Chinese", "Cantonese", "Japanese"]
-
-    private static func isLatinLetter(_ scalar: UnicodeScalar) -> Bool {
-        let v = scalar.value
-        return (0x0041...0x005A).contains(v)
-            || (0x0061...0x007A).contains(v)
-            || (0x00C0...0x024F).contains(v)
-    }
-
     private static func joinChunkTexts(_ texts: [String], languages: [String?]) -> String {
         var out = ""
         var prevLanguage: String?
         for (rawText, lang) in zip(texts, languages) {
             let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { continue }
-            if !out.isEmpty {
-                let cjkBoundary =
-                    (prevLanguage.map { noSpaceLanguages.contains($0) } ?? false)
-                    || (lang.map { noSpaceLanguages.contains($0) } ?? false)
-                let bothLatin: Bool
-                if let lastScalar = out.unicodeScalars.last, let firstScalar = text.unicodeScalars.first {
-                    bothLatin = isLatinLetter(lastScalar) && isLatinLetter(firstScalar)
-                } else {
-                    bothLatin = false
-                }
-                if !cjkBoundary || bothLatin {
-                    out.append(" ")
-                }
+            if !out.isEmpty, BilingualChunkJoiner.needsSpace(
+                after: out.unicodeScalars.last,
+                previousLanguage: prevLanguage,
+                before: text.unicodeScalars.first,
+                nextLanguage: lang
+            ) {
+                out.append(" ")
             }
             out.append(text)
             prevLanguage = lang

@@ -65,6 +65,7 @@ public actor Qwen3ASRRuntime {
     private static let lowMemoryIdleTimeoutSeconds: TimeInterval = 45 * 60
     private static let lowMemoryDefaultCacheLimit: Int = 32 * 1024 * 1024
     private static let highMemoryDefaultCacheLimit: Int = 128 * 1024 * 1024
+    private static let segmentsPerCacheClear = 4
 
     private let modelDirectoryProvider: @Sendable () -> URL
     private let metallibURL: URL?
@@ -84,6 +85,7 @@ public actor Qwen3ASRRuntime {
     private var pressureLevel: MemoryPressureLevel = .normal
     private var lastPressureGeneration: UInt64 = 0
     private var hasWarmedUp: Bool = false
+    private var segmentsSinceCacheClear = 0
     private var idleUnloadTask: Task<Void, Never>?
     private var pressureSource: DispatchSourceMemoryPressure?
     private var transcriptionWaiters: [CheckedContinuation<Void, Never>] = []
@@ -140,6 +142,7 @@ public actor Qwen3ASRRuntime {
     /// Acquires a recording session lease preventing mid-recording eviction.
     public func beginRecordingSession() {
         activeRecordingSessions += 1
+        segmentsSinceCacheClear = 0
         cancelIdleUnload()
     }
 
@@ -272,19 +275,62 @@ public actor Qwen3ASRRuntime {
         return output
     }
 
+    /// Decodes one live-typing segment as a single chunk. Keep a recording session lease for the
+    /// whole dictation: between segments nothing else stops the weights from being evicted.
+    /// Pass `language: nil` so the user can change language at any pause.
+    public func transcribeSegment(
+        samples: [Float],
+        context: String = "",
+        language: String? = nil
+    ) async throws -> Qwen3TranscriptionOutput {
+        if Qwen3ASRMelSpectrogram.isSilenceOrTooShort(samples) {
+            let durationSeconds = Double(samples.count) / Double(Qwen3ASRConfig.sampleRate)
+            return Qwen3TranscriptionOutput(text: "", detectedLanguage: nil, processingSeconds: 0, audioDurationSeconds: durationSeconds)
+        }
+        let output = try await withExclusiveModel { [self] loaded in
+            segmentsSinceCacheClear += 1
+            let clearsCache = segmentsSinceCacheClear >= Self.segmentsPerCacheClear
+            if clearsCache { segmentsSinceCacheClear = 0 }
+            return await runOnMLXQueue {
+                let output = loaded.model.transcribeSegment(
+                    samples: samples,
+                    melExtractor: loaded.melExtractor,
+                    tokenizer: loaded.tokenizer,
+                    context: context,
+                    language: language,
+                    promptCache: loaded.promptCache
+                )
+                // Frees unused buffers only. The weights and the cached prompt stay.
+                if clearsCache { Memory.clearCache() }
+                return output
+            }
+        }
+        await applyPostActivityEvictionPolicy()
+        return output
+    }
+
     private func runTranscription(samples: [Float], context: String, language: String?) async throws -> Qwen3TranscriptionOutput {
+        try await withExclusiveModel { [self] loaded in
+            await runOnMLXQueue {
+                loaded.model.transcribe(
+                    samples: samples,
+                    melExtractor: loaded.melExtractor,
+                    tokenizer: loaded.tokenizer,
+                    context: context,
+                    language: language,
+                    promptCache: loaded.promptCache
+                )
+            }
+        }
+    }
+
+    /// Waits for the model and for any other decode, then marks it busy while `work` runs.
+    private func withExclusiveModel(
+        _ work: (LoadedQwen3ASR) async -> Qwen3TranscriptionOutput
+    ) async throws -> Qwen3TranscriptionOutput {
         let loaded = try await acquireLoadedForTranscription()
         cancelIdleUnload()
-        let output = await runOnMLXQueue {
-            loaded.model.transcribe(
-                samples: samples,
-                melExtractor: loaded.melExtractor,
-                tokenizer: loaded.tokenizer,
-                context: context,
-                language: language,
-                promptCache: loaded.promptCache
-            )
-        }
+        let output = await work(loaded)
         hasWarmedUp = true
         if case .transcribing = state { state = .loaded(loaded) }
         resumeAllTranscriptionWaiters()
